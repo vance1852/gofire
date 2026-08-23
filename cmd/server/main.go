@@ -34,7 +34,8 @@ func main() {
 		logger.Error("migration failed", "error", err)
 		os.Exit(2)
 	}
-	server := &http.Server{Addr: cfg.ListenAddr, Handler: (httpapi.Server{DB: db, Auth: auth.Service{DB: db, SessionTTL: 12 * time.Hour}}).Handler(), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 20 * time.Second, WriteTimeout: 20 * time.Second, IdleTimeout: 60 * time.Second}
+	authService := auth.NewService(auth.Repository{DB: db}, 12*time.Hour, platform.SystemClock{})
+	server := &http.Server{Addr: cfg.ListenAddr, Handler: (httpapi.Server{DB: db, Auth: authService}).Handler(), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 20 * time.Second, WriteTimeout: 20 * time.Second, IdleTimeout: 60 * time.Second}
 	go func() {
 		logger.Info("server started", "addr", cfg.ListenAddr)
 		if err := server.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {

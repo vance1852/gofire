@@ -56,6 +56,19 @@ type emissionFixture struct {
 	token            string
 }
 
+func testAuthService(db *sql.DB, clock platform.Clock) auth.Service {
+	return auth.NewService(auth.Repository{DB: db}, time.Hour, clock)
+}
+
+func mustPasswordHash(t *testing.T, password string) string {
+	t.Helper()
+	hash, err := auth.HashPassword(password)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return hash
+}
+
 func seedEmissionFixture(t *testing.T, db *sql.DB, now time.Time) emissionFixture {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -67,7 +80,7 @@ func seedEmissionFixture(t *testing.T, db *sql.DB, now time.Time) emissionFixtur
 	}
 	var userID, contractID, deliveryID int64
 	username := fmt.Sprintf("compliance-%d", suffix)
-	if err := db.QueryRowContext(ctx, `INSERT INTO users(plant_id,username,role,password_hash) VALUES($1,$2,'compliance',$3) RETURNING id`, f.plantID, username, auth.HashPassword("integration-password")).Scan(&userID); err != nil {
+	if err := db.QueryRowContext(ctx, `INSERT INTO users(plant_id,username,role,password_hash) VALUES($1,$2,'compliance',$3) RETURNING id`, f.plantID, username, mustPasswordHash(t, "integration-password")).Scan(&userID); err != nil {
 		t.Fatal(err)
 	}
 	if err := db.QueryRowContext(ctx, `INSERT INTO waste_contracts(plant_id,supplier,permit_no,max_daily_kg) VALUES($1,'Integration Supplier',$2,10000) RETURNING id`, f.plantID, fmt.Sprintf("permit-%d", suffix)).Scan(&contractID); err != nil {
@@ -82,11 +95,11 @@ func seedEmissionFixture(t *testing.T, db *sql.DB, now time.Time) emissionFixtur
 	if _, err := db.ExecContext(ctx, `INSERT INTO emission_limits(plant_id,pollutant,limit_value,unit,valid_from) VALUES($1,'NOx',100,'mg/Nm3',$2)`, f.plantID, now.Add(-time.Hour)); err != nil {
 		t.Fatal(err)
 	}
-	token, _, err := (auth.Service{DB: db, SessionTTL: time.Hour}).Login(ctx, username, "integration-password")
+	result, err := testAuthService(db, platform.SystemClock{}).Login(ctx, username, "integration-password")
 	if err != nil {
 		t.Fatal(err)
 	}
-	f.token = token
+	f.token = result.Token
 	return f
 }
 
@@ -94,7 +107,7 @@ func TestEmissionEndpointPersistsEvaluatedSample(t *testing.T) {
 	db := httpIntegrationDB(t)
 	now := time.Now().UTC().Truncate(time.Microsecond)
 	f := seedEmissionFixture(t, db, now)
-	h := Server{DB: db, Auth: auth.Service{DB: db}}.Handler()
+	h := Server{DB: db, Auth: testAuthService(db, platform.SystemClock{})}.Handler()
 	req := httptest.NewRequest(http.MethodPost, fmt.Sprintf("/v1/batches/%d/emissions", f.batchID), strings.NewReader(`{"pollutant":"NOx","unit":"mg/Nm3","value":125}`))
 	req.Header.Set("Authorization", "Bearer "+f.token)
 	res := httptest.NewRecorder()
@@ -126,7 +139,7 @@ func TestEmissionEndpointMapsUnitValidationError(t *testing.T) {
 	db := httpIntegrationDB(t)
 	now := time.Now().UTC().Truncate(time.Microsecond)
 	f := seedEmissionFixture(t, db, now)
-	h := Server{DB: db, Auth: auth.Service{DB: db}}.Handler()
+	h := Server{DB: db, Auth: testAuthService(db, platform.SystemClock{})}.Handler()
 	req := httptest.NewRequest(http.MethodPost, fmt.Sprintf("/v1/batches/%d/emissions", f.batchID), strings.NewReader(`{"pollutant":"NOx","unit":"ppm","value":125}`))
 	req.Header.Set("Authorization", "Bearer "+f.token)
 	res := httptest.NewRecorder()
@@ -153,16 +166,16 @@ func TestEmissionEndpointRequiresComplianceRole(t *testing.T) {
 	ctx := context.Background()
 	var userID int64
 	username := fmt.Sprintf("operator-%d", time.Now().UnixNano())
-	if err := db.QueryRowContext(ctx, `INSERT INTO users(plant_id,username,role,password_hash) VALUES($1,$2,'operator',$3) RETURNING id`, f.plantID, username, auth.HashPassword("integration-password")).Scan(&userID); err != nil {
+	if err := db.QueryRowContext(ctx, `INSERT INTO users(plant_id,username,role,password_hash) VALUES($1,$2,'operator',$3) RETURNING id`, f.plantID, username, mustPasswordHash(t, "integration-password")).Scan(&userID); err != nil {
 		t.Fatal(err)
 	}
-	token, _, err := (auth.Service{DB: db, SessionTTL: time.Hour}).Login(ctx, username, "integration-password")
+	result, err := testAuthService(db, platform.SystemClock{}).Login(ctx, username, "integration-password")
 	if err != nil {
 		t.Fatal(err)
 	}
-	h := Server{DB: db, Auth: auth.Service{DB: db}}.Handler()
+	h := Server{DB: db, Auth: testAuthService(db, platform.SystemClock{})}.Handler()
 	req := httptest.NewRequest(http.MethodPost, fmt.Sprintf("/v1/batches/%d/emissions", f.batchID), strings.NewReader(`{"pollutant":"NOx","unit":"mg/Nm3","value":90}`))
-	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("Authorization", "Bearer "+result.Token)
 	res := httptest.NewRecorder()
 	h.ServeHTTP(res, req)
 	if res.Code != http.StatusForbidden {
