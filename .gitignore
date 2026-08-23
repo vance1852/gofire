@@ -1,0 +1,6 @@
+.env
+*.db
+coverage.out
+bin/
+.gocache/
+.gomodcache/
