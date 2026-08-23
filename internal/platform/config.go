@@ -1,0 +1,76 @@
+package platform
+
+import (
+	"fmt"
+	"os"
+	"strconv"
+	"time"
+)
+
+type Config struct {
+	DatabaseURL     string
+	ListenAddr      string
+	ShutdownTimeout time.Duration
+	WorkerInterval  time.Duration
+	WorkerLease     time.Duration
+	Timezone        *time.Location
+}
+
+func LoadConfig() (Config, error) {
+	rawURL := os.Getenv("GOFIRE_DATABASE_URL")
+	if rawURL == "" {
+		return Config{}, fmt.Errorf("GOFIRE_DATABASE_URL is required")
+	}
+	addr := os.Getenv("GOFIRE_LISTEN_ADDR")
+	if addr == "" {
+		addr = ":8080"
+	}
+	timeout, err := durationEnv("GOFIRE_SHUTDOWN_TIMEOUT", 15*time.Second)
+	if err != nil {
+		return Config{}, err
+	}
+	interval, err := durationEnv("GOFIRE_WORKER_INTERVAL", 2*time.Second)
+	if err != nil {
+		return Config{}, err
+	}
+	lease, err := durationEnv("GOFIRE_WORKER_LEASE", 30*time.Second)
+	if err != nil {
+		return Config{}, err
+	}
+	zone := os.Getenv("GOFIRE_TIMEZONE")
+	if zone == "" {
+		zone = "Asia/Shanghai"
+	}
+	loc, err := time.LoadLocation(zone)
+	if err != nil {
+		return Config{}, fmt.Errorf("timezone: %w", err)
+	}
+	return Config{DatabaseURL: rawURL, ListenAddr: addr, ShutdownTimeout: timeout, WorkerInterval: interval, WorkerLease: lease, Timezone: loc}, nil
+}
+
+func durationEnv(key string, fallback time.Duration) (time.Duration, error) {
+	value := os.Getenv(key)
+	if value == "" {
+		return fallback, nil
+	}
+	parsed, err := time.ParseDuration(value)
+	if err != nil {
+		return 0, fmt.Errorf("%s: %w", key, err)
+	}
+	if parsed <= 0 {
+		return 0, fmt.Errorf("%s must be positive", key)
+	}
+	return parsed, nil
+}
+
+func IntEnv(key string, fallback int) (int, error) {
+	value := os.Getenv(key)
+	if value == "" {
+		return fallback, nil
+	}
+	n, err := strconv.Atoi(value)
+	if err != nil {
+		return 0, fmt.Errorf("%s: %w", key, err)
+	}
+	return n, nil
+}

@@ -1,0 +1,57 @@
+package burn
+
+import (
+	"fmt"
+	"time"
+)
+
+type RecoveryAction string
+
+const (
+	RecoverResume  RecoveryAction = "resume"
+	RecoverAbort   RecoveryAction = "abort"
+	RecoverInspect RecoveryAction = "inspect"
+)
+
+type RecoveryRecord struct {
+	BatchID    int64
+	Previous   Status
+	Action     RecoveryAction
+	OperatorID int64
+	At         time.Time
+	Notes      string
+}
+
+func (r RecoveryRecord) Validate() error {
+	if r.BatchID <= 0 || r.OperatorID <= 0 || r.At.IsZero() {
+		return fmt.Errorf("recovery record incomplete")
+	}
+	if r.Action != RecoverResume && r.Action != RecoverAbort && r.Action != RecoverInspect {
+		return fmt.Errorf("unknown recovery action")
+	}
+	return nil
+}
+func RecoverBatch(b Batch, action RecoveryAction, operator int64, at time.Time) (Batch, RecoveryRecord, error) {
+	record := RecoveryRecord{BatchID: b.ID, Previous: b.Status, Action: action, OperatorID: operator, At: at}
+	if err := record.Validate(); err != nil {
+		return b, record, err
+	}
+	switch action {
+	case RecoverResume:
+		if b.Status != Aborted {
+			return b, record, fmt.Errorf("only aborted batches can resume")
+		}
+		b.Status = Queued
+		b.Version++
+	case RecoverAbort:
+		if b.Status == Completed {
+			return b, record, fmt.Errorf("completed batch cannot abort")
+		}
+		b.Status = Aborted
+		b.Version++
+	case RecoverInspect:
+	}
+	return b, record, nil
+}
+func RecoveryDeadline(at time.Time) time.Time { return at.Add(30 * time.Minute) }
+func RecoveryOverdue(at, now time.Time) bool  { return now.After(RecoveryDeadline(at)) }
