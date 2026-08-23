@@ -14,11 +14,16 @@ const (
 )
 
 type Alarm struct {
+	ID        int64
+	BatchID   int64
 	Code      string
 	Level     AlarmLevel
 	Message   string
 	RaisedAt  time.Time
+	RaisedBy  int64
 	ClearedAt *time.Time
+	ClearedBy *int64
+	Version   int64
 }
 
 func (a Alarm) Active() bool { return a.ClearedAt == nil }

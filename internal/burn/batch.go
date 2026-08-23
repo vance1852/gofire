@@ -21,6 +21,14 @@ func (r Repository) Create(ctx context.Context, plantID, deliveryID int64, furna
 	return id, err
 }
 func (r Repository) Transition(ctx context.Context, id, version int64, next Status, at time.Time, event Event) error {
+	if next == Completed {
+		_, err := r.CompleteSafely(ctx, id, version, event.ActorID, at)
+		return err
+	}
+	if next == Aborted {
+		_, _, err := r.AbortWithRecovery(ctx, id, version, event.ActorID, "batch transition requested safety shutdown", at)
+		return err
+	}
 	tx, err := r.DB.BeginTx(ctx, nil)
 	if err != nil {
 		return err

@@ -13,6 +13,29 @@ const (
 	RecoverInspect RecoveryAction = "inspect"
 )
 
+type RecoveryJobStatus string
+
+const (
+	RecoveryPending    RecoveryJobStatus = "pending"
+	RecoveryInProgress RecoveryJobStatus = "in_progress"
+	RecoveryCompleted  RecoveryJobStatus = "completed"
+	RecoveryCancelled  RecoveryJobStatus = "cancelled"
+)
+
+type RecoveryJob struct {
+	ID          int64
+	BatchID     int64
+	Status      RecoveryJobStatus
+	Reason      string
+	RequestedBy *int64
+	AssignedTo  *int64
+	LeaseToken  *string
+	LeaseUntil  *time.Time
+	Version     int64
+	CreatedAt   time.Time
+	CompletedAt *time.Time
+}
+
 type RecoveryRecord struct {
 	BatchID    int64
 	Previous   Status

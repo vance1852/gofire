@@ -17,12 +17,13 @@ func (s BatchService) Move(ctx context.Context, b Batch, next Status, actor *int
 	if err := ctx.Err(); err != nil {
 		return b, err
 	}
-	updated, err := Advance(b, next, s.now())
+	at := s.now()
+	updated, err := Advance(b, next, at)
 	if err != nil {
 		return b, err
 	}
 	if s.Repository != nil {
-		if err = s.Repository.Transition(ctx, b.ID, b.Version, next, s.now(), Event{Type: string(next), At: s.now(), ActorID: actor}); err != nil {
+		if err = s.Repository.Transition(ctx, b.ID, b.Version, next, at, Event{Type: string(next), At: at, ActorID: actor}); err != nil {
 			return b, fmt.Errorf("persist batch transition: %w", err)
 		}
 	}
