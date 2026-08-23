@@ -79,8 +79,8 @@ func (s Service) AcceptWithRequestID(ctx context.Context, requestID string, id, 
 
 	objectID := strconv.FormatInt(id, 10)
 	var status, externalRef string
-	var currentVersion int64
-	err = tx.QueryRowContext(ctx, `SELECT status,version,external_ref FROM waste_deliveries WHERE id=$1 FOR UPDATE`, id).Scan(&status, &currentVersion, &externalRef)
+	var currentVersion, plantID int64
+	err = tx.QueryRowContext(ctx, `SELECT d.status,d.version,d.external_ref,c.plant_id FROM waste_deliveries d JOIN waste_contracts c ON c.id=d.contract_id WHERE d.id=$1 FOR UPDATE OF d`, id).Scan(&status, &currentVersion, &externalRef, &plantID)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return s.recordAcceptanceFailure(ctx, tx, requestID, objectID, nil, id, version, netKG, status, fmt.Errorf("%w: id=%d", ErrDeliveryNotFound, id))
@@ -89,7 +89,7 @@ func (s Service) AcceptWithRequestID(ctx context.Context, requestID string, id, 
 	}
 
 	var operatorExists bool
-	if err = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM users WHERE id=$1)`, operatorID).Scan(&operatorExists); err != nil {
+	if err = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM users WHERE id=$1 AND plant_id=$2 AND active)`, operatorID, plantID).Scan(&operatorExists); err != nil {
 		return err
 	}
 	var actor *int64

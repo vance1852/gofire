@@ -136,6 +136,46 @@ func TestPostgresAcceptPersistsFailureAuditWithoutChangingDelivery(t *testing.T)
 	}
 }
 
+func TestPostgresAcceptRejectsOperatorFromAnotherPlant(t *testing.T) {
+	db := intakeIntegrationDB(t)
+	f := newAcceptanceFixture(t, db, string(Arrived))
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	suffix := strconv.FormatInt(time.Now().UnixNano(), 10)
+	var foreignPlantID, foreignUserID int64
+	if err := db.QueryRowContext(ctx, `INSERT INTO plants(code,name) VALUES($1,'Foreign Intake Plant') RETURNING id`, "INT-FOREIGN-"+suffix).Scan(&foreignPlantID); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.QueryRowContext(ctx, `INSERT INTO users(plant_id,username,role,password_hash) VALUES($1,$2,'operator','test') RETURNING id`, foreignPlantID, "foreign-intake-"+suffix).Scan(&foreignUserID); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		cleanupCtx, stop := context.WithTimeout(context.Background(), 10*time.Second)
+		defer stop()
+		_, _ = db.ExecContext(cleanupCtx, `DELETE FROM users WHERE id=$1`, foreignUserID)
+		_, _ = db.ExecContext(cleanupCtx, `DELETE FROM plants WHERE id=$1`, foreignPlantID)
+	})
+
+	err := (Service{DB: db}).AcceptWithRequestID(ctx, f.requestID, f.deliveryID, f.version, 83.25, foreignUserID, time.Now().UTC())
+	if !errors.Is(err, ErrOperatorNotFound) {
+		t.Fatalf("error=%v", err)
+	}
+	var status string
+	var weighings, failures int
+	if err := db.QueryRowContext(ctx, `SELECT status FROM waste_deliveries WHERE id=$1`, f.deliveryID).Scan(&status); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.QueryRowContext(ctx, `SELECT count(*) FROM weighings WHERE delivery_id=$1`, f.deliveryID).Scan(&weighings); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.QueryRowContext(ctx, `SELECT count(*) FROM audit_events WHERE object_type='waste_delivery' AND object_id=$1 AND result='failure'`, strconv.FormatInt(f.deliveryID, 10)).Scan(&failures); err != nil {
+		t.Fatal(err)
+	}
+	if status != string(Arrived) || weighings != 0 || failures != 1 {
+		t.Fatalf("status=%s weighings=%d failure audits=%d", status, weighings, failures)
+	}
+}
+
 func TestPostgresAcceptRollsBackWhenAuditInsertFails(t *testing.T) {
 	db := intakeIntegrationDB(t)
 	f := newAcceptanceFixture(t, db, string(Arrived))
