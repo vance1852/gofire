@@ -45,7 +45,7 @@ func TestPostgresWorkerClaimAndComplete(t *testing.T) {
 	if job.Kind != "integration" {
 		t.Fatalf("unexpected job %#v", job)
 	}
-	if err := jobs.Complete(ctx, job.ID, nil); err != nil {
+	if err := jobs.CompleteLease(ctx, job, nil, time.Now(), time.Now()); err != nil {
 		t.Fatal(err)
 	}
 	var status string

@@ -14,4 +14,11 @@ func TestRegistry(t *testing.T) {
 	if r.Register("x", func(context.Context, repository.Job) error { return nil }) == nil {
 		t.Fatal("duplicate accepted")
 	}
+	if err := r.Run(context.Background(), repository.Job{Kind: "x"}); err != nil {
+		t.Fatal(err)
+	}
+	err := r.Run(context.Background(), repository.Job{Kind: "missing"})
+	if err == nil || !repository.IsPermanent(err) {
+		t.Fatalf("missing handler classification: %v", err)
+	}
 }

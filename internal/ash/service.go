@@ -6,7 +6,20 @@ import (
 	"time"
 )
 
-type StabilizationService struct{ Clock func() time.Time }
+type StabilizationService struct {
+	Clock func() time.Time
+	Store *Repository
+}
+
+func (s StabilizationService) Queue(ctx context.Context, lotID int64) (int64, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	if s.Store == nil {
+		return 0, fmt.Errorf("ash repository is required")
+	}
+	return s.Store.QueueStabilization(ctx, lotID, s.now())
+}
 
 func (s StabilizationService) Begin(ctx context.Context, lot Lot) (Lot, error) {
 	if err := ctx.Err(); err != nil {
@@ -27,9 +40,13 @@ func (s StabilizationService) Certificate(ctx context.Context, lot Lot, destinat
 	if lot.Status != Released {
 		return Certificate{}, fmt.Errorf("lot is not released")
 	}
-	now := time.Now()
-	if s.Clock != nil {
-		now = s.Clock()
-	}
+	now := s.now()
 	return Certificate{LotID: lot.ID, Destination: destination, Permit: permit, IssuedAt: now, ValidUntil: now.Add(24 * time.Hour)}, nil
+}
+
+func (s StabilizationService) now() time.Time {
+	if s.Clock != nil {
+		return s.Clock()
+	}
+	return time.Now()
 }
