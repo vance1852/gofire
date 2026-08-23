@@ -8,6 +8,7 @@ import (
 	"github.com/vance1852/gofire/internal/auth"
 	"github.com/vance1852/gofire/internal/httpapi"
 	"github.com/vance1852/gofire/internal/platform"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -36,18 +37,36 @@ func main() {
 	}
 	authService := auth.NewService(auth.Repository{DB: db}, 12*time.Hour, platform.SystemClock{})
 	server := &http.Server{Addr: cfg.ListenAddr, Handler: (httpapi.Server{DB: db, Auth: authService}).Handler(), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 20 * time.Second, WriteTimeout: 20 * time.Second, IdleTimeout: 60 * time.Second}
+	listener, err := net.Listen("tcp", cfg.ListenAddr)
+	if err != nil {
+		logger.Error("server listen failed", "addr", cfg.ListenAddr, "error", err)
+		os.Exit(2)
+	}
+	serveResult := make(chan error, 1)
 	go func() {
-		logger.Info("server started", "addr", cfg.ListenAddr)
-		if err := server.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
-			logger.Error("server stopped", "error", err)
-		}
+		serveResult <- server.Serve(listener)
 	}()
-	signals := make(chan os.Signal, 1)
-	signal.Notify(signals, syscall.SIGINT, syscall.SIGTERM)
-	<-signals
+	logger.Info("server started", "addr", listener.Addr().String())
+	signalCtx, stopSignals := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stopSignals()
+	select {
+	case err = <-serveResult:
+		if !errors.Is(err, http.ErrServerClosed) {
+			logger.Error("server stopped", "error", err)
+			os.Exit(1)
+		}
+		return
+	case <-signalCtx.Done():
+	}
 	shutdownCtx, stop := context.WithTimeout(context.Background(), cfg.ShutdownTimeout)
 	defer stop()
 	if err := server.Shutdown(shutdownCtx); err != nil {
 		logger.Error("shutdown failed", "error", err)
+		_ = listener.Close()
+		os.Exit(1)
+	}
+	if err = <-serveResult; !errors.Is(err, http.ErrServerClosed) {
+		logger.Error("server stopped during shutdown", "error", err)
+		os.Exit(1)
 	}
 }
