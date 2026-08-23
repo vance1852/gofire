@@ -42,11 +42,11 @@ func TestPostgresManifestTrackingIsOrderedAndVersioned(t *testing.T) {
 		t.Fatal(err)
 	}
 	var batch int64
-	if err := db.QueryRowContext(ctx, `INSERT INTO waste_contracts(plant_id,supplier,permit_no,max_daily_kg) VALUES($1,'supplier',$2,1000) RETURNING id`, plant, fmt.Sprintf("tracking-permit-%d", suffix)).Scan(&lot); err != nil {
+	if err := db.QueryRowContext(ctx, `INSERT INTO waste_contracts(plant_id,supplier,permit_no,max_daily_grams) VALUES($1,'supplier',$2,1000000) RETURNING id`, plant, fmt.Sprintf("tracking-permit-%d", suffix)).Scan(&lot); err != nil {
 		t.Fatal(err)
 	}
 	var delivery int64
-	if err := db.QueryRowContext(ctx, `INSERT INTO waste_deliveries(contract_id,external_ref,status,declared_kg) VALUES($1,$2,'accepted',10) RETURNING id`, lot, fmt.Sprintf("tracking-delivery-%d", suffix)).Scan(&delivery); err != nil {
+	if err := db.QueryRowContext(ctx, `INSERT INTO waste_deliveries(contract_id,external_ref,status,declared_grams) VALUES($1,$2,'accepted',10000) RETURNING id`, lot, fmt.Sprintf("tracking-delivery-%d", suffix)).Scan(&delivery); err != nil {
 		t.Fatal(err)
 	}
 	if err := db.QueryRowContext(ctx, `INSERT INTO incineration_batches(plant_id,delivery_id,furnace_no,status) VALUES($1,$2,'F1','completed') RETURNING id`, plant, delivery).Scan(&batch); err != nil {

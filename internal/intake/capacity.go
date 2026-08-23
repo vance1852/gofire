@@ -3,7 +3,6 @@ package intake
 import (
 	"errors"
 	"fmt"
-	"math"
 	"strings"
 	"time"
 )
@@ -15,19 +14,49 @@ var (
 	ErrCapacityWindowConflict        = errors.New("intake capacity window conflict")
 	ErrCapacityWindowClosed          = errors.New("intake capacity window is closed")
 	ErrCapacityExceeded              = errors.New("intake capacity exceeded")
-	ErrCapacityOwnerNotFound         = errors.New("intake reservation owner not found")
-	ErrCapacityOwnerNotEligible      = errors.New("intake reservation owner is not eligible")
+	ErrContractDailyCapacityExceeded = errors.New("waste contract daily capacity exceeded")
+	ErrCapacityActorNotFound         = errors.New("intake actor not found")
+	ErrCapacityActorNotEligible      = errors.New("intake actor is not eligible")
 	ErrCapacityContractNotFound      = errors.New("waste contract not found")
 	ErrCapacityContractNotEligible   = errors.New("waste contract is not eligible")
 	ErrCapacityReservationNotFound   = errors.New("intake reservation not found")
-	ErrCapacityReservationConflict   = errors.New("intake reservation conflicts with an active booking")
+	ErrCapacityReservationConflict   = errors.New("intake reservation conflicts with an existing delivery")
 	ErrCapacityReservationOwner      = errors.New("intake reservation ownership mismatch")
 	ErrCapacityReservationVersion    = errors.New("intake reservation version conflict")
 	ErrCapacityReservationState      = errors.New("intake reservation state conflict")
+	ErrCapacityDeliveryState         = errors.New("scheduled delivery can no longer be cancelled")
 	ErrScheduleIdempotencyConflict   = errors.New("schedule idempotency key conflict")
 	ErrCancelIdempotencyConflict     = errors.New("cancel idempotency key conflict")
 	ErrCapacityInvariant             = errors.New("intake capacity invariant violation")
 )
+
+type CapacityRole string
+
+const (
+	CapacityRoleOperator   CapacityRole = "operator"
+	CapacityRoleCompliance CapacityRole = "compliance"
+	CapacityRoleAdmin      CapacityRole = "admin"
+)
+
+// Actor is supplied by the authenticated transport boundary. Mutation inputs
+// deliberately carry no user, role, or plant fields of their own.
+type Actor struct {
+	UserID  int64
+	PlantID int64
+	Role    CapacityRole
+}
+
+func (a Actor) validate(allowed ...CapacityRole) error {
+	if a.UserID <= 0 || a.PlantID <= 0 {
+		return fmt.Errorf("%w: actor identity is required", ErrCapacityInvalidInput)
+	}
+	for _, role := range allowed {
+		if a.Role == role {
+			return nil
+		}
+	}
+	return fmt.Errorf("%w: role=%q", ErrCapacityActorNotEligible, a.Role)
+}
 
 type CapacityWindowStatus string
 
@@ -44,31 +73,36 @@ const (
 )
 
 type CapacityWindow struct {
-	ID         int64
-	PlantID    int64
-	CreatedBy  int64
-	StartsAt   time.Time
-	EndsAt     time.Time
-	CapacityKG float64
-	ReservedKG float64
-	Status     CapacityWindowStatus
-	Version    int64
-	CreatedAt  time.Time
-	UpdatedAt  time.Time
+	ID              int64
+	PlantID         int64
+	CreatedBy       int64
+	StartsAt        time.Time
+	EndsAt          time.Time
+	ServiceDate     time.Time
+	ServiceTimezone string
+	CapacityGrams   int64
+	ReservedGrams   int64
+	Status          CapacityWindowStatus
+	Version         int64
+	CreatedAt       time.Time
+	UpdatedAt       time.Time
 }
 
-func (w CapacityWindow) RemainingKG() float64 {
-	return w.CapacityKG - w.ReservedKG
+func (w CapacityWindow) RemainingGrams() int64 {
+	return w.CapacityGrams - w.ReservedGrams
 }
 
 type CapacityReservation struct {
 	ID                    int64
+	PlantID               int64
 	WindowID              int64
 	ContractID            int64
+	DeliveryID            int64
 	OwnerID               int64
+	ServiceDate           time.Time
 	RequestKey            string
 	ExternalRef           string
-	ReservedKG            float64
+	ReservedGrams         int64
 	Status                CapacityReservationStatus
 	Version               int64
 	CancelledBy           *int64
@@ -80,25 +114,24 @@ type CapacityReservation struct {
 }
 
 type OpenCapacityWindowInput struct {
-	PlantID    int64
-	CreatedBy  int64
-	StartsAt   time.Time
-	EndsAt     time.Time
-	CapacityKG float64
+	RequestID     string
+	StartsAt      time.Time
+	EndsAt        time.Time
+	CapacityGrams int64
 }
 
 type ScheduleCapacityInput struct {
+	RequestID   string
 	WindowID    int64
 	ContractID  int64
-	OwnerID     int64
 	RequestKey  string
 	ExternalRef string
-	Kilograms   float64
+	Grams       int64
 }
 
 type CancelCapacityInput struct {
+	RequestID       string
 	ReservationID   int64
-	OwnerID         int64
 	ExpectedVersion int64
 	RequestKey      string
 }
@@ -113,62 +146,65 @@ type CancelCapacityResult struct {
 	Replayed    bool
 }
 
-func normalizeOpenCapacityWindowInput(in OpenCapacityWindowInput, now time.Time) (OpenCapacityWindowInput, error) {
-	if in.PlantID <= 0 || in.CreatedBy <= 0 {
-		return in, fmt.Errorf("%w: plant and creator are required", ErrCapacityInvalidInput)
+func normalizeOpenCapacityWindowInput(in OpenCapacityWindowInput) (OpenCapacityWindowInput, error) {
+	var err error
+	if in.RequestID, err = normalizeCapacityIdentifier("request ID", in.RequestID); err != nil {
+		return in, err
 	}
 	if in.StartsAt.IsZero() || in.EndsAt.IsZero() || !in.EndsAt.After(in.StartsAt) {
 		return in, fmt.Errorf("%w: capacity window times are invalid", ErrCapacityInvalidInput)
 	}
-	if !in.EndsAt.After(now) {
-		return in, fmt.Errorf("%w: capacity window must end in the future", ErrCapacityInvalidInput)
-	}
-	kg, err := normalizeCapacityKilograms(in.CapacityKG)
-	if err != nil {
+	if err := validateCapacityGrams(in.CapacityGrams); err != nil {
 		return in, err
 	}
-	in.CapacityKG = kg
 	return in, nil
 }
 
 func normalizeScheduleCapacityInput(in ScheduleCapacityInput) (ScheduleCapacityInput, error) {
-	if in.WindowID <= 0 || in.ContractID <= 0 || in.OwnerID <= 0 {
-		return in, fmt.Errorf("%w: window, contract, and owner are required", ErrCapacityInvalidInput)
+	if in.WindowID <= 0 || in.ContractID <= 0 {
+		return in, fmt.Errorf("%w: window and contract are required", ErrCapacityInvalidInput)
 	}
-	in.RequestKey = strings.TrimSpace(in.RequestKey)
-	in.ExternalRef = strings.TrimSpace(in.ExternalRef)
-	if in.RequestKey == "" || len(in.RequestKey) > 200 {
-		return in, fmt.Errorf("%w: request key is invalid", ErrCapacityInvalidInput)
-	}
-	if in.ExternalRef == "" || len(in.ExternalRef) > 200 {
-		return in, fmt.Errorf("%w: external reference is invalid", ErrCapacityInvalidInput)
-	}
-	kg, err := normalizeCapacityKilograms(in.Kilograms)
-	if err != nil {
+	var err error
+	if in.RequestID, err = normalizeCapacityIdentifier("request ID", in.RequestID); err != nil {
 		return in, err
 	}
-	in.Kilograms = kg
+	if in.RequestKey, err = normalizeCapacityIdentifier("request key", in.RequestKey); err != nil {
+		return in, err
+	}
+	if in.ExternalRef, err = normalizeCapacityIdentifier("external reference", in.ExternalRef); err != nil {
+		return in, err
+	}
+	if err := validateCapacityGrams(in.Grams); err != nil {
+		return in, err
+	}
 	return in, nil
 }
 
 func normalizeCancelCapacityInput(in CancelCapacityInput) (CancelCapacityInput, error) {
-	if in.ReservationID <= 0 || in.OwnerID <= 0 || in.ExpectedVersion <= 0 {
-		return in, fmt.Errorf("%w: reservation, owner, and version are required", ErrCapacityInvalidInput)
+	if in.ReservationID <= 0 || in.ExpectedVersion <= 0 {
+		return in, fmt.Errorf("%w: reservation and version are required", ErrCapacityInvalidInput)
 	}
-	in.RequestKey = strings.TrimSpace(in.RequestKey)
-	if in.RequestKey == "" || len(in.RequestKey) > 200 {
-		return in, fmt.Errorf("%w: cancellation request key is invalid", ErrCapacityInvalidInput)
+	var err error
+	if in.RequestID, err = normalizeCapacityIdentifier("request ID", in.RequestID); err != nil {
+		return in, err
+	}
+	if in.RequestKey, err = normalizeCapacityIdentifier("cancellation request key", in.RequestKey); err != nil {
+		return in, err
 	}
 	return in, nil
 }
 
-func normalizeCapacityKilograms(value float64) (float64, error) {
-	if math.IsNaN(value) || math.IsInf(value, 0) || value <= 0 || value > 1_000_000_000 {
-		return 0, fmt.Errorf("%w: kilograms must be finite and positive", ErrCapacityInvalidInput)
+func normalizeCapacityIdentifier(name, value string) (string, error) {
+	value = strings.TrimSpace(value)
+	if value == "" || len(value) > 200 {
+		return "", fmt.Errorf("%w: %s is invalid", ErrCapacityInvalidInput, name)
 	}
-	rounded := math.Round(value*1000) / 1000
-	if math.Abs(value-rounded) > 0.000000001 {
-		return 0, fmt.Errorf("%w: kilograms support at most three decimal places", ErrCapacityInvalidInput)
+	return value, nil
+}
+
+func validateCapacityGrams(value int64) error {
+	if value <= 0 || value > 100_000_000_000_000 {
+		return fmt.Errorf("%w: grams must be positive and within the supported range", ErrCapacityInvalidInput)
 	}
-	return rounded, nil
+	return nil
 }

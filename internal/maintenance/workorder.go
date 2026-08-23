@@ -1,6 +1,6 @@
 package maintenance
 
-import "fmt"
+import "time"
 
 type Status string
 
@@ -13,18 +13,28 @@ const (
 	Cancelled  Status = "cancelled"
 )
 
-type WorkOrder struct {
-	ID      int64
-	Status  Status
-	Version int64
-}
+type Priority string
 
-func Transition(w WorkOrder, next Status) (WorkOrder, error) {
-	valid := map[Status]map[Status]bool{Open: {Assigned: true, Cancelled: true}, Assigned: {InProgress: true, Blocked: true, Cancelled: true}, InProgress: {Blocked: true, Completed: true, Cancelled: true}, Blocked: {InProgress: true, Cancelled: true}, Completed: {}, Cancelled: {}}
-	if !valid[w.Status][next] {
-		return w, fmt.Errorf("invalid maintenance transition")
-	}
-	w.Status = next
-	w.Version++
-	return w, nil
+const (
+	PriorityLow      Priority = "low"
+	PriorityNormal   Priority = "normal"
+	PriorityHigh     Priority = "high"
+	PriorityCritical Priority = "critical"
+)
+
+type WorkOrder struct {
+	ID              int64
+	PlantID         int64
+	AssetCode       string
+	Priority        Priority
+	Status          Status
+	OwnerID         *int64
+	DueAt           *time.Time
+	Version         int64
+	EscalationLevel int
+	BlockedReason   *string
+	CreatedAt       time.Time
+	UpdatedAt       time.Time
+	CompletedAt     *time.Time
+	CancelledAt     *time.Time
 }

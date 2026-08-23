@@ -2,29 +2,94 @@ package burn
 
 import (
 	"context"
+	"database/sql"
+	"errors"
 	"testing"
 	"time"
 )
 
-type fakeTransition struct{ called bool }
-
-func (f *fakeTransition) Transition(context.Context, int64, int64, Status, time.Time, Event) error {
-	f.called = true
-	return nil
-}
-func TestBatchServiceMove(t *testing.T) {
-	repo := &fakeTransition{}
-	s := BatchService{Repository: repo, Clock: func() time.Time { return time.Unix(1, 0) }}
-	b, err := s.Move(context.Background(), Batch{ID: 1, Status: Queued, Version: 1}, Feeding, nil)
-	if err != nil || b.Status != Feeding || !repo.called {
-		t.Fatalf("%#v %v", b, err)
+func TestNewServiceEnforcesRecoveryLeaseBounds(t *testing.T) {
+	repository := Repository{DB: &sql.DB{}}
+	service, err := NewService(repository, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if service.leaseTTL != DefaultRecoveryLeaseTTL {
+		t.Fatalf("default lease TTL=%s", service.leaseTTL)
+	}
+	for _, leaseTTL := range []time.Duration{time.Millisecond, MaxRecoveryLeaseTTL + time.Second} {
+		if _, err = NewService(repository, leaseTTL); err == nil {
+			t.Fatalf("accepted lease TTL %s", leaseTTL)
+		}
 	}
 }
-func TestBatchServiceCancellation(t *testing.T) {
+
+func TestServiceStopsBeforePersistenceOnCancellation(t *testing.T) {
+	service, err := NewService(Repository{DB: &sql.DB{}}, time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	_, err := (BatchService{}).Move(ctx, Batch{Status: Queued}, Feeding, nil)
-	if err == nil {
-		t.Fatal("expected cancellation")
+	actor := Actor{UserID: 7, PlantID: 4, Role: ActorOperator}
+	if _, err = service.Complete(ctx, actor, 1, 1); !errors.Is(err, context.Canceled) {
+		t.Fatalf("completion error=%v", err)
+	}
+	if _, _, err = service.Abort(ctx, actor, 1, 1, "shutdown"); !errors.Is(err, context.Canceled) {
+		t.Fatalf("abort error=%v", err)
+	}
+}
+
+func TestServiceRejectsUntrustedActorClaims(t *testing.T) {
+	service, err := NewService(Repository{DB: &sql.DB{}}, time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	actors := []Actor{
+		{PlantID: 1, Role: ActorOperator},
+		{UserID: 1, Role: ActorOperator},
+		{UserID: 1, PlantID: 1, Role: "maintenance"},
+	}
+	for _, actor := range actors {
+		if _, err = service.RaiseAlarm(context.Background(), actor, 1, "PRESSURE", Critical, "pressure is high"); !errors.Is(err, ErrActorForbidden) {
+			t.Fatalf("actor=%#v error=%v", actor, err)
+		}
+	}
+}
+
+func TestServiceRoutesTerminalTransitionsThroughLifecycleCommands(t *testing.T) {
+	service, err := NewService(Repository{DB: &sql.DB{}}, time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	actor := Actor{UserID: 7, PlantID: 4, Role: ActorOperator}
+	for _, status := range []Status{Completed, Aborted} {
+		if _, err = service.Move(context.Background(), actor, 1, 1, status); !errors.Is(err, ErrLifecycleCommandRequired) {
+			t.Fatalf("terminal transition %s error=%v", status, err)
+		}
+	}
+}
+
+func TestRecoveryTokensAreOpaqueAndDigested(t *testing.T) {
+	first, firstDigest, err := newRecoveryToken()
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, secondDigest, err := newRecoveryToken()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if first == "" || second == "" || first == second {
+		t.Fatalf("tokens first=%q second=%q", first, second)
+	}
+	if string(firstDigest) == first || string(secondDigest) == second {
+		t.Fatal("plaintext token was used as its persistence value")
+	}
+	calculated, err := recoveryTokenDigest(first)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !sameDigest(firstDigest, calculated) || sameDigest(firstDigest, secondDigest) {
+		t.Fatal("token digest comparison is inconsistent")
 	}
 }

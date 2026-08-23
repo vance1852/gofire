@@ -8,15 +8,17 @@ import (
 )
 
 type Config struct {
-	DatabaseURL         string
-	ListenAddr          string
-	ShutdownTimeout     time.Duration
-	WorkerInterval      time.Duration
-	WorkerLease         time.Duration
-	AuthCleanupInterval time.Duration
-	AuthRetention       time.Duration
-	AuthCleanupBatch    int
-	Timezone            *time.Location
+	DatabaseURL           string
+	ListenAddr            string
+	ShutdownTimeout       time.Duration
+	WorkerInterval        time.Duration
+	WorkerLease           time.Duration
+	AuthCleanupInterval   time.Duration
+	AuthRetention         time.Duration
+	AuthCleanupBatch      int
+	RecoveryWorkerUserID  int64
+	RecoveryWorkerPlantID int64
+	Timezone              *time.Location
 }
 
 func LoadConfig() (Config, error) {
@@ -52,6 +54,14 @@ func LoadConfig() (Config, error) {
 	if err != nil || authCleanupBatch < 1 || authCleanupBatch > 10000 {
 		return Config{}, fmt.Errorf("GOFIRE_AUTH_CLEANUP_BATCH must be between 1 and 10000")
 	}
+	recoveryUserID, err := Int64Env("GOFIRE_RECOVERY_WORKER_USER_ID", 0)
+	if err != nil || recoveryUserID < 0 {
+		return Config{}, fmt.Errorf("GOFIRE_RECOVERY_WORKER_USER_ID must be non-negative")
+	}
+	recoveryPlantID, err := Int64Env("GOFIRE_RECOVERY_WORKER_PLANT_ID", 0)
+	if err != nil || recoveryPlantID < 0 {
+		return Config{}, fmt.Errorf("GOFIRE_RECOVERY_WORKER_PLANT_ID must be non-negative")
+	}
 	zone := os.Getenv("GOFIRE_TIMEZONE")
 	if zone == "" {
 		zone = "Asia/Shanghai"
@@ -64,6 +74,7 @@ func LoadConfig() (Config, error) {
 		DatabaseURL: rawURL, ListenAddr: addr, ShutdownTimeout: timeout,
 		WorkerInterval: interval, WorkerLease: lease,
 		AuthCleanupInterval: authCleanupInterval, AuthRetention: authRetention, AuthCleanupBatch: authCleanupBatch,
+		RecoveryWorkerUserID: recoveryUserID, RecoveryWorkerPlantID: recoveryPlantID,
 		Timezone: loc,
 	}, nil
 }
@@ -89,6 +100,18 @@ func IntEnv(key string, fallback int) (int, error) {
 		return fallback, nil
 	}
 	n, err := strconv.Atoi(value)
+	if err != nil {
+		return 0, fmt.Errorf("%s: %w", key, err)
+	}
+	return n, nil
+}
+
+func Int64Env(key string, fallback int64) (int64, error) {
+	value := os.Getenv(key)
+	if value == "" {
+		return fallback, nil
+	}
+	n, err := strconv.ParseInt(value, 10, 64)
 	if err != nil {
 		return 0, fmt.Errorf("%s: %w", key, err)
 	}

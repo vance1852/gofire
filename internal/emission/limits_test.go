@@ -4,11 +4,18 @@ import (
 	"context"
 	"errors"
 	"testing"
-	"time"
 )
 
 func TestRepositoryRejectsInvalidUnitBeforeWrite(t *testing.T) {
-	_, err := (Repository{}).Record(context.Background(), 1, Sample{Pollutant: "NOx", Unit: "ppm", Value: 10, Limit: 100}, time.Now())
+	_, err := (MonitorService{Store: Repository{}}).RecordSample(context.Background(), RecordCommand{
+		Actor:      Actor{UserID: 1, PlantID: 1, Role: "compliance"},
+		BatchID:    1,
+		RequestID:  "invalid-unit-request",
+		RequestKey: "invalid-unit",
+		Pollutant:  "NOx",
+		Unit:       "ppm",
+		Value:      10,
+	})
 	if !errors.Is(err, ErrInvalidUnit) {
 		t.Fatalf("invalid unit error = %v", err)
 	}

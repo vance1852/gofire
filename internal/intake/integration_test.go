@@ -55,10 +55,10 @@ func newAcceptanceFixture(t *testing.T, db *sql.DB, status string) acceptanceFix
 	if err := db.QueryRowContext(ctx, `INSERT INTO users(plant_id,username,role,password_hash) VALUES($1,$2,'operator','test') RETURNING id`, f.plantID, "intake-"+strings.ReplaceAll(suffix, ".", "")).Scan(&f.userID); err != nil {
 		t.Fatal(err)
 	}
-	if err := db.QueryRowContext(ctx, `INSERT INTO waste_contracts(plant_id,supplier,permit_no,max_daily_kg) VALUES($1,'Integration Supplier',$2,1000) RETURNING id`, f.plantID, "permit-"+strings.ReplaceAll(suffix, ".", "")).Scan(&f.contractID); err != nil {
+	if err := db.QueryRowContext(ctx, `INSERT INTO waste_contracts(plant_id,supplier,permit_no,max_daily_grams) VALUES($1,'Integration Supplier',$2,1000000) RETURNING id`, f.plantID, "permit-"+strings.ReplaceAll(suffix, ".", "")).Scan(&f.contractID); err != nil {
 		t.Fatal(err)
 	}
-	if err := db.QueryRowContext(ctx, `INSERT INTO waste_deliveries(contract_id,external_ref,status,declared_kg) VALUES($1,$2,$3,100) RETURNING id,version`, f.contractID, "delivery-"+strings.ReplaceAll(suffix, ".", ""), status).Scan(&f.deliveryID, &f.version); err != nil {
+	if err := db.QueryRowContext(ctx, `INSERT INTO waste_deliveries(contract_id,external_ref,status,declared_grams) VALUES($1,$2,$3,100000) RETURNING id,version`, f.contractID, "delivery-"+strings.ReplaceAll(suffix, ".", ""), status).Scan(&f.deliveryID, &f.version); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {

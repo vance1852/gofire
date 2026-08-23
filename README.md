@@ -8,11 +8,13 @@ The backend uses PostgreSQL for production state. Ordered SQL migrations are emb
 
 Copy the values from `.env.example` into the process environment and set `GOFIRE_DATABASE_URL` to the target PostgreSQL DSN. Start the backend with `make run` or `GOTOOLCHAIN=local go run ./cmd/server`. `GET /healthz` is liveness; `GET /readyz` checks the database.
 
-Compliance and admin sessions can record a batch reading with `POST /v1/batches/{batchID}/emissions` and a Bearer token. The endpoint resolves the plant's active pollutant limit, evaluates the reading, and persists it in `emission_samples`.
+Compliance and admin sessions can record a batch reading with `POST /v1/batches/{batchID}/emissions`, a Bearer token, and an `Idempotency-Key`. The endpoint resolves the plant's active pollutant limit with PostgreSQL-authoritative time, evaluates and persists the reading, opens an alert for an exceedance, and commits the audit event in the same transaction. Retrying the same payload with the same key returns the original result.
 
 The root `Dockerfile` builds `cmd/server` with Go 1.22 and runs the resulting static binary as a non-root user. Supply the same database environment variables when starting the image.
 
 The server periodically removes expired sessions, old revoked sessions, and stale login-throttle rows in bounded PostgreSQL batches. Configure this lifecycle with `GOFIRE_AUTH_CLEANUP_INTERVAL`, `GOFIRE_AUTH_RETENTION`, and `GOFIRE_AUTH_CLEANUP_BATCH`; database time is authoritative for the retention cutoff.
+
+Set `GOFIRE_RECOVERY_WORKER_USER_ID` and `GOFIRE_RECOVERY_WORKER_PLANT_ID` to enable the in-process burn recovery worker. It claims pending or expired recovery leases and resumes only aborted batches without an active critical alarm; leave both at `0` when recovery is operated manually.
 
 The image also contains `/app/gofire-stabilizer-worker`. Run it as a separate process with the database, worker lease and `GOFIRE_STABILIZER_*` settings. It claims queued ash lots with PostgreSQL-authoritative leases and calls the equipment gateway with a per-attempt idempotency key; cancellation returns unfinished work to the retry lifecycle through the normal finalizer.
 

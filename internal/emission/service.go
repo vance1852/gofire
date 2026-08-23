@@ -4,21 +4,42 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
+	"strings"
 	"time"
 )
 
 var (
 	ErrInvalidUnit        = errors.New("invalid emission unit")
+	ErrInvalidValue       = errors.New("invalid emission value")
+	ErrInvalidRequest     = errors.New("invalid emission request")
 	ErrLimitNotConfigured = errors.New("emission limit not configured")
 	ErrBatchNotFound      = errors.New("emission batch not found")
+	ErrBatchNotActive     = errors.New("emission batch is not active")
+	ErrForbidden          = errors.New("emission operation forbidden")
+	ErrRequestConflict    = errors.New("emission request conflict")
 	ErrStoreUnavailable   = errors.New("emission store unavailable")
 )
 
 // SampleStore is the persistence boundary used by the monitoring workflow.
 type SampleStore interface {
-	ActiveLimit(ctx context.Context, plantID int64, pollutant string, at time.Time) (Limit, error)
-	BatchBelongsToPlant(ctx context.Context, plantID, batchID int64) (bool, error)
-	Record(ctx context.Context, batchID int64, s Sample, at time.Time) (int64, error)
+	RecordEvaluatedSample(context.Context, RecordCommand) (RecordResult, error)
+}
+
+type Actor struct {
+	UserID  int64
+	PlantID int64
+	Role    string
+}
+
+type RecordCommand struct {
+	Actor      Actor
+	BatchID    int64
+	RequestID  string
+	RequestKey string
+	Pollutant  string
+	Unit       string
+	Value      float64
 }
 
 type MonitorService struct {
@@ -42,48 +63,43 @@ func (s MonitorService) Record(ctx context.Context, pollutant, unit string, valu
 }
 
 type RecordResult struct {
-	ID        int64
-	Verdict   Verdict
-	SampledAt time.Time
+	ID         int64
+	LimitID    int64
+	AlertID    int64
+	Verdict    Verdict
+	LimitValue float64
+	SampledAt  time.Time
+	Replayed   bool
 }
 
 // RecordSample resolves the active plant limit, evaluates the reading, and
 // persists the evaluated sample for the owned batch.
-func (s MonitorService) RecordSample(ctx context.Context, plantID, batchID int64, pollutant, unit string, value float64) (RecordResult, error) {
+func (s MonitorService) RecordSample(ctx context.Context, command RecordCommand) (RecordResult, error) {
 	if err := ctx.Err(); err != nil {
 		return RecordResult{}, err
 	}
-	if err := ValidateUnit(pollutant, unit); err != nil {
+	command.RequestKey = strings.TrimSpace(command.RequestKey)
+	command.RequestID = strings.TrimSpace(command.RequestID)
+	command.Pollutant = strings.TrimSpace(command.Pollutant)
+	command.Unit = strings.TrimSpace(command.Unit)
+	if command.Actor.UserID < 1 || command.Actor.PlantID < 1 || command.BatchID < 1 ||
+		command.RequestID == "" || len(command.RequestID) > 200 ||
+		command.RequestKey == "" || len(command.RequestKey) > 200 {
+		return RecordResult{}, ErrInvalidRequest
+	}
+	if command.Actor.Role != "compliance" && command.Actor.Role != "admin" {
+		return RecordResult{}, ErrForbidden
+	}
+	if math.IsNaN(command.Value) || math.IsInf(command.Value, 0) || command.Value < 0 || command.Value >= 1_000_000_000 {
+		return RecordResult{}, ErrInvalidValue
+	}
+	if err := ValidateUnit(command.Pollutant, command.Unit); err != nil {
 		return RecordResult{}, err
 	}
 	if s.Store == nil {
 		return RecordResult{}, ErrStoreUnavailable
 	}
-	at := s.At()
-	belongs, err := s.Store.BatchBelongsToPlant(ctx, plantID, batchID)
-	if err != nil {
-		return RecordResult{}, fmt.Errorf("check emission batch ownership: %w", err)
-	}
-	if !belongs {
-		return RecordResult{}, ErrBatchNotFound
-	}
-	limit, err := s.Store.ActiveLimit(ctx, plantID, pollutant, at)
-	if err != nil {
-		return RecordResult{}, err
-	}
-	if limit.Unit != unit {
-		return RecordResult{}, fmt.Errorf("%w: expected %s for %s", ErrInvalidUnit, limit.Unit, pollutant)
-	}
-	checker := MonitorService{Limits: map[string]float64{pollutant: limit.Value}}
-	verdict, err := checker.Record(ctx, pollutant, unit, value)
-	if err != nil {
-		return RecordResult{}, err
-	}
-	id, err := s.Store.Record(ctx, batchID, Sample{Pollutant: pollutant, Unit: unit, Value: value, Limit: limit.Value}, at)
-	if err != nil {
-		return RecordResult{}, fmt.Errorf("record emission sample: %w", err)
-	}
-	return RecordResult{ID: id, Verdict: verdict, SampledAt: at}, nil
+	return s.Store.RecordEvaluatedSample(ctx, command)
 }
 func (s MonitorService) Scan(ctx context.Context, readings []Reading) []Incident {
 	if ctx.Err() != nil {

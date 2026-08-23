@@ -102,14 +102,14 @@ func seedAuthHTTPFixture(t *testing.T, db *sql.DB) authHTTPFixture {
 	}
 	var contractID, deliveryID int64
 	if err := db.QueryRowContext(ctx, `
-		INSERT INTO waste_contracts(plant_id, supplier, permit_no, max_daily_kg)
-		VALUES ($1, 'Authentication Supplier', $2, 10000)
+		INSERT INTO waste_contracts(plant_id, supplier, permit_no, max_daily_grams)
+		VALUES ($1, 'Authentication Supplier', $2, 10000000)
 		RETURNING id`, fixture.plantID, "auth-permit-"+suffix).Scan(&contractID); err != nil {
 		t.Fatal(err)
 	}
 	if err := db.QueryRowContext(ctx, `
-		INSERT INTO waste_deliveries(contract_id, external_ref, status, declared_kg)
-		VALUES ($1, $2, 'accepted', 1000)
+		INSERT INTO waste_deliveries(contract_id, external_ref, status, declared_grams)
+		VALUES ($1, $2, 'accepted', 1000000)
 		RETURNING id`, contractID, "auth-delivery-"+suffix).Scan(&deliveryID); err != nil {
 		t.Fatal(err)
 	}
@@ -141,6 +141,9 @@ func authRequest(t *testing.T, handler http.Handler, method, path, body, token, 
 	}
 	if token != "" {
 		request.Header.Set("Authorization", "Bearer "+token)
+	}
+	if strings.Contains(path, "/emissions") && requestID != "" {
+		request.Header.Set("Idempotency-Key", requestID+"-key")
 	}
 	response := httptest.NewRecorder()
 	handler.ServeHTTP(response, request)
@@ -288,7 +291,7 @@ func TestPostgresAuthenticationHTTPUpgradesHistoricalPasswordLengths(t *testing.
 func TestPostgresLegacyUpgradeRollsBackWhenSessionCreationFails(t *testing.T) {
 	db := httpIntegrationDB(t)
 	fixture := seedAuthHTTPFixture(t, db)
-	const duplicateToken = "57964ab5-8847-4572-8f8e-ed1e8b88bf08"
+	duplicateToken := uuid.NewString()
 	if _, err := db.Exec(`
 		INSERT INTO sessions(id, user_id, expires_at, auth_version)
 		SELECT $1, id, clock_timestamp() + interval '1 hour', auth_version

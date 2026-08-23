@@ -46,10 +46,10 @@ func createAshFixture(t *testing.T, db *sql.DB) ashFixture {
 	if err := db.QueryRowContext(ctx, `INSERT INTO plants(code,name) VALUES($1,$2) RETURNING id`, "ASH-"+suffix, "Ash integration plant").Scan(&f.plantID); err != nil {
 		t.Fatal(err)
 	}
-	if err := db.QueryRowContext(ctx, `INSERT INTO waste_contracts(plant_id,supplier,permit_no,max_daily_kg) VALUES($1,'integration supplier',$2,10000) RETURNING id`, f.plantID, "PERMIT-"+suffix).Scan(&f.contractID); err != nil {
+	if err := db.QueryRowContext(ctx, `INSERT INTO waste_contracts(plant_id,supplier,permit_no,max_daily_grams) VALUES($1,'integration supplier',$2,10000000) RETURNING id`, f.plantID, "PERMIT-"+suffix).Scan(&f.contractID); err != nil {
 		t.Fatal(err)
 	}
-	if err := db.QueryRowContext(ctx, `INSERT INTO waste_deliveries(contract_id,external_ref,status,declared_kg) VALUES($1,$2,'accepted',1000) RETURNING id`, f.contractID, "DELIVERY-"+suffix).Scan(&f.deliveryID); err != nil {
+	if err := db.QueryRowContext(ctx, `INSERT INTO waste_deliveries(contract_id,external_ref,status,declared_grams) VALUES($1,$2,'accepted',1000000) RETURNING id`, f.contractID, "DELIVERY-"+suffix).Scan(&f.deliveryID); err != nil {
 		t.Fatal(err)
 	}
 	if err := db.QueryRowContext(ctx, `INSERT INTO incineration_batches(plant_id,delivery_id,furnace_no,status) VALUES($1,$2,'F-1','completed') RETURNING id`, f.plantID, f.deliveryID).Scan(&f.batchID); err != nil {
