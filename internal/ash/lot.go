@@ -91,7 +91,7 @@ func (r Repository) BeginStabilizationAttempt(ctx context.Context, job repositor
 		return 0, err
 	}
 	defer tx.Rollback()
-	if err = validateLease(ctx, tx, job, at); err != nil {
+	if err = validateLease(ctx, tx, job); err != nil {
 		return 0, err
 	}
 	var lotStatus Status
@@ -124,13 +124,13 @@ func (r Repository) BeginStabilizationAttempt(ctx context.Context, job repositor
 
 // FinalizeStabilization commits the run result, lot outcome, and queue outcome
 // atomically. A stale worker therefore cannot release or quarantine a lot.
-func (r Repository) FinalizeStabilization(ctx context.Context, job repository.Job, result error, now, retryAt time.Time) error {
+func (r Repository) FinalizeStabilization(ctx context.Context, job repository.Job, result error, now time.Time, retryDelay time.Duration) error {
 	tx, err := r.DB.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
-	if err = validateLease(ctx, tx, job, now); err != nil {
+	if err = validateLease(ctx, tx, job); err != nil {
 		return err
 	}
 	var runID int64
@@ -168,20 +168,22 @@ func (r Repository) FinalizeStabilization(ctx context.Context, job repository.Jo
 			return err
 		}
 	}
-	if err = (repository.Jobs{DB: r.DB}).CompleteLeaseTx(ctx, tx, job, result, now, retryAt); err != nil {
+	if err = (repository.Jobs{DB: r.DB}).CompleteLeaseTx(ctx, tx, job, result, retryDelay); err != nil {
 		return err
 	}
 	return tx.Commit()
 }
 
-func validateLease(ctx context.Context, tx *sql.Tx, job repository.Job, at time.Time) error {
+func validateLease(ctx context.Context, tx *sql.Tx, job repository.Job) error {
 	var status, token string
-	var until time.Time
-	err := tx.QueryRowContext(ctx, `SELECT status,lease_token,lease_until FROM worker_jobs WHERE id=$1 FOR UPDATE`, job.ID).Scan(&status, &token, &until)
+	var active bool
+	err := tx.QueryRowContext(ctx, `
+		SELECT status,lease_token::text,lease_until > clock_timestamp()
+		FROM worker_jobs WHERE id=$1 FOR UPDATE`, job.ID).Scan(&status, &token, &active)
 	if err != nil {
 		return err
 	}
-	if status != "leased" || token != job.LeaseToken || !until.After(at) {
+	if status != "leased" || token != job.LeaseToken || !active {
 		return repository.ErrLeaseLost
 	}
 	return nil

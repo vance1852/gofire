@@ -12,6 +12,8 @@ Compliance and admin sessions can record a batch reading with `POST /v1/batches/
 
 The root `Dockerfile` builds `cmd/server` with Go 1.22 and runs the resulting static binary as a non-root user. Supply the same database environment variables when starting the image.
 
+The image also contains `/app/gofire-stabilizer-worker`. Run it as a separate process with the database, worker lease and `GOFIRE_STABILIZER_*` settings. It claims queued ash lots with PostgreSQL-authoritative leases and calls the equipment gateway with a per-attempt idempotency key; cancellation returns unfinished work to the retry lifecycle through the normal finalizer.
+
 ## Validation
 
 Run the complete local gates through the Make targets:

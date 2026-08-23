@@ -68,18 +68,21 @@ func enqueue(ctx context.Context, execer execContext, kind string, id int64, at 
 	return nil
 }
 
-func (j Jobs) Claim(ctx context.Context, now time.Time, lease time.Duration) (Job, error) {
-	return j.claim(ctx, "", now, lease)
+func (j Jobs) Claim(ctx context.Context, lease time.Duration) (Job, error) {
+	return j.claim(ctx, "", lease)
 }
 
-func (j Jobs) ClaimKind(ctx context.Context, kind string, now time.Time, lease time.Duration) (Job, error) {
+func (j Jobs) ClaimKind(ctx context.Context, kind string, lease time.Duration) (Job, error) {
 	if kind == "" {
 		return Job{}, fmt.Errorf("worker job kind required")
 	}
-	return j.claim(ctx, kind, now, lease)
+	return j.claim(ctx, kind, lease)
 }
 
-func (j Jobs) claim(ctx context.Context, kind string, now time.Time, lease time.Duration) (Job, error) {
+func (j Jobs) claim(ctx context.Context, kind string, lease time.Duration) (Job, error) {
+	if j.DB == nil {
+		return Job{}, fmt.Errorf("worker job database is nil")
+	}
 	if lease <= 0 {
 		return Job{}, fmt.Errorf("worker lease must be positive")
 	}
@@ -89,58 +92,83 @@ func (j Jobs) claim(ctx context.Context, kind string, now time.Time, lease time.
 	}
 	defer tx.Rollback()
 	var out Job
-	query := `SELECT id,kind,aggregate_id,attempts FROM worker_jobs WHERE (status='queued' OR status='retryable' OR (status='leased' AND lease_until <= $1)) AND available_at <= $1 ORDER BY available_at,id FOR UPDATE SKIP LOCKED LIMIT 1`
-	args := []any{now}
+	token := uuid.NewString()
+	query := `
+		WITH candidate AS (
+			SELECT id FROM worker_jobs
+			WHERE (status='queued' OR status='retryable' OR (status='leased' AND lease_until <= clock_timestamp()))
+			  AND available_at <= clock_timestamp()
+			ORDER BY available_at,id
+			FOR UPDATE SKIP LOCKED LIMIT 1
+		)
+		UPDATE worker_jobs AS job
+		SET status='leased',attempts=job.attempts+1,
+			lease_until=clock_timestamp()+$1::interval,lease_token=$2
+		FROM candidate
+		WHERE job.id=candidate.id
+		RETURNING job.id,job.kind,job.aggregate_id,job.attempts,job.lease_until,job.lease_token::text`
+	args := []any{lease.String(), token}
 	if kind != "" {
-		query = `SELECT id,kind,aggregate_id,attempts FROM worker_jobs WHERE kind=$2 AND (status='queued' OR status='retryable' OR (status='leased' AND lease_until <= $1)) AND available_at <= $1 ORDER BY available_at,id FOR UPDATE SKIP LOCKED LIMIT 1`
+		query = `
+			WITH candidate AS (
+				SELECT id FROM worker_jobs
+				WHERE kind=$3
+				  AND (status='queued' OR status='retryable' OR (status='leased' AND lease_until <= clock_timestamp()))
+				  AND available_at <= clock_timestamp()
+				ORDER BY available_at,id
+				FOR UPDATE SKIP LOCKED LIMIT 1
+			)
+			UPDATE worker_jobs AS job
+			SET status='leased',attempts=job.attempts+1,
+				lease_until=clock_timestamp()+$1::interval,lease_token=$2
+			FROM candidate
+			WHERE job.id=candidate.id
+			RETURNING job.id,job.kind,job.aggregate_id,job.attempts,job.lease_until,job.lease_token::text`
 		args = append(args, kind)
 	}
-	err = tx.QueryRowContext(ctx, query, args...).Scan(&out.ID, &out.Kind, &out.AggregateID, &out.Attempts)
-	if err != nil {
-		return out, err
-	}
-	until := now.Add(lease)
-	token := uuid.NewString()
-	_, err = tx.ExecContext(ctx, `UPDATE worker_jobs SET status='leased',attempts=attempts+1,lease_until=$1,lease_token=$2 WHERE id=$3`, until, token, out.ID)
+	err = tx.QueryRowContext(ctx, query, args...).Scan(&out.ID, &out.Kind, &out.AggregateID, &out.Attempts, &out.LeaseUntil, &out.LeaseToken)
 	if err != nil {
 		return out, err
 	}
 	out.Status = "leased"
-	out.Attempts++
-	out.LeaseToken = token
-	out.LeaseUntil = &until
 	return out, tx.Commit()
 }
 
 // CompleteLease commits a handler result only while the claimed lease is
 // still owned by this worker. retryAt is the next eligible time for a retry.
-func (j Jobs) CompleteLease(ctx context.Context, job Job, errValue error, now, retryAt time.Time) error {
-	return completeLease(ctx, j.DB, job, errValue, now, retryAt)
+func (j Jobs) CompleteLease(ctx context.Context, job Job, errValue error, retryDelay time.Duration) error {
+	return completeLease(ctx, j.DB, job, errValue, retryDelay)
 }
 
 // CompleteLeaseTx lets a domain repository commit its state changes and the
 // queue outcome in one PostgreSQL transaction.
-func (j Jobs) CompleteLeaseTx(ctx context.Context, tx *sql.Tx, job Job, errValue error, now, retryAt time.Time) error {
-	return completeLease(ctx, tx, job, errValue, now, retryAt)
+func (j Jobs) CompleteLeaseTx(ctx context.Context, tx *sql.Tx, job Job, errValue error, retryDelay time.Duration) error {
+	return completeLease(ctx, tx, job, errValue, retryDelay)
 }
 
-func completeLease(ctx context.Context, execer execContext, job Job, errValue error, now, retryAt time.Time) error {
+func completeLease(ctx context.Context, execer execContext, job Job, errValue error, retryDelay time.Duration) error {
 	if job.ID <= 0 || job.LeaseToken == "" {
 		return ErrLeaseLost
 	}
 	status := "succeeded"
 	message := any(nil)
-	available := now
 	if errValue != nil {
 		message = errValue.Error()
 		if IsPermanent(errValue) {
 			status = "failed"
 		} else {
 			status = "retryable"
-			available = retryAt
 		}
 	}
-	result, err := execer.ExecContext(ctx, `UPDATE worker_jobs SET status=$1,last_error=$2,lease_until=NULL,lease_token=NULL,available_at=$3 WHERE id=$4 AND status='leased' AND lease_token=$5 AND lease_until > $6`, status, message, available, job.ID, job.LeaseToken, now)
+	if status == "retryable" && retryDelay <= 0 {
+		return fmt.Errorf("worker retry delay must be positive")
+	}
+	result, err := execer.ExecContext(ctx, `
+		UPDATE worker_jobs
+		SET status=$1,last_error=$2,lease_until=NULL,lease_token=NULL,
+			available_at=CASE WHEN $1='retryable' THEN clock_timestamp()+$3::interval ELSE clock_timestamp() END
+		WHERE id=$4 AND status='leased' AND lease_token=$5 AND lease_until > clock_timestamp()`,
+		status, message, retryDelay.String(), job.ID, job.LeaseToken)
 	if err != nil {
 		return err
 	}
@@ -152,14 +180,14 @@ func completeLease(ctx context.Context, execer execContext, job Job, errValue er
 }
 
 // ReleaseLease makes a cancelled in-flight job eligible for another worker.
-func (j Jobs) ReleaseLease(ctx context.Context, job Job, reason string, at time.Time) error {
+func (j Jobs) ReleaseLease(ctx context.Context, job Job, reason string) error {
 	if job.ID <= 0 || job.LeaseToken == "" {
 		return ErrLeaseLost
 	}
-	if at.IsZero() {
-		at = time.Now()
-	}
-	result, err := j.DB.ExecContext(ctx, `UPDATE worker_jobs SET status='retryable',last_error=$1,lease_until=NULL,lease_token=NULL,available_at=$2 WHERE id=$3 AND status='leased' AND lease_token=$4 AND lease_until > $5`, reason, at, job.ID, job.LeaseToken, at)
+	result, err := j.DB.ExecContext(ctx, `
+		UPDATE worker_jobs
+		SET status='retryable',last_error=$1,lease_until=NULL,lease_token=NULL,available_at=clock_timestamp()
+		WHERE id=$2 AND status='leased' AND lease_token=$3 AND lease_until > clock_timestamp()`, reason, job.ID, job.LeaseToken)
 	if err != nil {
 		return err
 	}

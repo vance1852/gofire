@@ -10,7 +10,7 @@ import (
 )
 
 type Handler func(context.Context, repository.Job) error
-type Finalizer func(context.Context, repository.Job, error, time.Time, time.Time) error
+type Finalizer func(context.Context, repository.Job, error, time.Time, time.Duration) error
 type Worker struct {
 	Jobs            repository.Jobs
 	Kind            string
@@ -34,26 +34,26 @@ func (w Worker) Run(ctx context.Context) error {
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
-		case now := <-ticker.C:
-			if _, err := w.RunOnce(ctx, now); err != nil {
+		case <-ticker.C:
+			if _, err := w.RunOnce(ctx); err != nil {
 				return err
 			}
 		}
 	}
 }
 
-// RunOnce processes at most one eligible job and is shared by the production
-// loop and deterministic integration tests.
-func (w Worker) RunOnce(ctx context.Context, claimAt time.Time) (bool, error) {
+// RunOnce processes at most one eligible job. PostgreSQL is the authoritative
+// clock for job availability and lease ownership across worker replicas.
+func (w Worker) RunOnce(ctx context.Context) (bool, error) {
 	if w.Lease <= 0 || w.Handler == nil {
 		return false, errors.New("worker configuration invalid")
 	}
 	var job repository.Job
 	var err error
 	if w.Kind == "" {
-		job, err = w.Jobs.Claim(ctx, claimAt, w.Lease)
+		job, err = w.Jobs.Claim(ctx, w.Lease)
 	} else {
-		job, err = w.Jobs.ClaimKind(ctx, w.Kind, claimAt, w.Lease)
+		job, err = w.Jobs.ClaimKind(ctx, w.Kind, w.Lease)
 	}
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil
@@ -63,7 +63,7 @@ func (w Worker) RunOnce(ctx context.Context, claimAt time.Time) (bool, error) {
 	}
 	result := w.Handler(ctx, job)
 	finishedAt := w.now()
-	retryAt := finishedAt.Add(Backoff(job.Attempts-1, w.retryBase(), w.retryMax()))
+	retryDelay := Backoff(job.Attempts-1, w.retryBase(), w.retryMax())
 	cleanupTimeout := w.CleanupTimeout
 	if cleanupTimeout <= 0 {
 		cleanupTimeout = 5 * time.Second
@@ -72,9 +72,11 @@ func (w Worker) RunOnce(ctx context.Context, claimAt time.Time) (bool, error) {
 	defer cancel()
 	finalizer := w.Finalizer
 	if finalizer == nil {
-		finalizer = w.Jobs.CompleteLease
+		finalizer = func(ctx context.Context, job repository.Job, result error, _ time.Time, retryDelay time.Duration) error {
+			return w.Jobs.CompleteLease(ctx, job, result, retryDelay)
+		}
 	}
-	if err = finalizer(cleanupCtx, job, result, finishedAt, retryAt); err != nil {
+	if err = finalizer(cleanupCtx, job, result, finishedAt, retryDelay); err != nil {
 		return true, err
 	}
 	if result != nil {

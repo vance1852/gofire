@@ -48,11 +48,11 @@ func (h StabilizationHandler) Handle(ctx context.Context, job repository.Job) er
 	return err
 }
 
-func (h StabilizationHandler) Finalize(ctx context.Context, job repository.Job, result error, now, retryAt time.Time) error {
+func (h StabilizationHandler) Finalize(ctx context.Context, job repository.Job, result error, now time.Time, retryDelay time.Duration) error {
 	if h.Store == nil {
 		return fmt.Errorf("ash repository is required")
 	}
-	return h.Store.FinalizeStabilization(ctx, job, result, now, retryAt)
+	return h.Store.FinalizeStabilization(ctx, job, result, now, retryDelay)
 }
 
 func (h StabilizationHandler) now() time.Time {

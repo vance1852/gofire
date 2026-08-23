@@ -76,7 +76,7 @@ func TestPostgresStabilizationWorkerLifecycle(t *testing.T) {
 	defer cancel()
 	store := &Repository{DB: db}
 	jobs := repository.Jobs{DB: db}
-	base := time.Date(2026, 8, 23, 8, 0, 0, 0, time.UTC)
+	base := time.Now().UTC().Add(-time.Minute)
 
 	retryLot, err := store.Create(ctx, fixture.batchID, "fly", 120)
 	if err != nil {
@@ -110,15 +110,18 @@ func TestPostgresStabilizationWorkerLifecycle(t *testing.T) {
 		RetryMax:  time.Minute,
 		Clock:     func() time.Time { return clockNow },
 	}
-	if processed, runErr := w.RunOnce(ctx, base); runErr != nil || !processed {
+	if processed, runErr := w.RunOnce(ctx); runErr != nil || !processed {
 		t.Fatalf("first attempt processed=%v err=%v", processed, runErr)
 	}
 	assertAshState(t, db, retryLot, "stabilizing", "failed", "retryable", 1)
-	if processed, runErr := w.RunOnce(ctx, base.Add(500*time.Millisecond)); runErr != nil || processed {
+	if processed, runErr := w.RunOnce(ctx); runErr != nil || processed {
 		t.Fatalf("job ignored backoff processed=%v err=%v", processed, runErr)
 	}
+	if _, err = db.ExecContext(ctx, `UPDATE worker_jobs SET available_at=clock_timestamp()-interval '1 second' WHERE kind=$1 AND aggregate_id=$2`, StabilizationJobKind, retryLot); err != nil {
+		t.Fatal(err)
+	}
 	clockNow = base.Add(2*time.Second + 100*time.Millisecond)
-	if processed, runErr := w.RunOnce(ctx, base.Add(2*time.Second)); runErr != nil || !processed {
+	if processed, runErr := w.RunOnce(ctx); runErr != nil || !processed {
 		t.Fatalf("second attempt processed=%v err=%v", processed, runErr)
 	}
 	assertAshState(t, db, retryLot, "released", "passed", "succeeded", 2)
@@ -132,11 +135,14 @@ func TestPostgresStabilizationWorkerLifecycle(t *testing.T) {
 		t.Fatal(err)
 	}
 	clockNow = base.Add(10*time.Second + 100*time.Millisecond)
-	if _, err = w.RunOnce(ctx, base.Add(10*time.Second)); err != nil {
+	if _, err = w.RunOnce(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = db.ExecContext(ctx, `UPDATE worker_jobs SET available_at=clock_timestamp()-interval '1 second' WHERE kind=$1 AND aggregate_id=$2`, StabilizationJobKind, quarantineLot); err != nil {
 		t.Fatal(err)
 	}
 	clockNow = base.Add(12*time.Second + 100*time.Millisecond)
-	if _, err = w.RunOnce(ctx, base.Add(12*time.Second)); err != nil {
+	if _, err = w.RunOnce(ctx); err != nil {
 		t.Fatal(err)
 	}
 	assertAshState(t, db, quarantineLot, "quarantined", "failed", "failed", 2)
@@ -149,26 +155,29 @@ func TestPostgresStabilizationWorkerLifecycle(t *testing.T) {
 	if _, err = service.Queue(ctx, staleLot); err != nil {
 		t.Fatal(err)
 	}
-	staleJob, err := jobs.ClaimKind(ctx, StabilizationJobKind, base.Add(20*time.Second), time.Second)
+	staleJob, err := jobs.ClaimKind(ctx, StabilizationJobKind, time.Minute)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if _, err = store.BeginStabilizationAttempt(ctx, staleJob, base.Add(20*time.Second)); err != nil {
 		t.Fatal(err)
 	}
-	newJob, err := jobs.ClaimKind(ctx, StabilizationJobKind, base.Add(22*time.Second), time.Minute)
+	if _, err = db.ExecContext(ctx, `UPDATE worker_jobs SET lease_until=clock_timestamp()-interval '1 second' WHERE id=$1`, staleJob.ID); err != nil {
+		t.Fatal(err)
+	}
+	newJob, err := jobs.ClaimKind(ctx, StabilizationJobKind, time.Minute)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if _, err = store.BeginStabilizationAttempt(ctx, newJob, base.Add(22*time.Second)); err != nil {
 		t.Fatal(err)
 	}
-	err = store.FinalizeStabilization(ctx, staleJob, nil, base.Add(22*time.Second), base.Add(23*time.Second))
+	err = store.FinalizeStabilization(ctx, staleJob, nil, base.Add(22*time.Second), time.Second)
 	if !errors.Is(err, repository.ErrLeaseLost) {
 		t.Fatalf("stale lease finalized after reclaim: %v", err)
 	}
 	assertAshState(t, db, staleLot, "stabilizing", "running", "leased", 2)
-	if err = store.FinalizeStabilization(ctx, newJob, nil, base.Add(22*time.Second+time.Millisecond), base.Add(23*time.Second)); err != nil {
+	if err = store.FinalizeStabilization(ctx, newJob, nil, base.Add(22*time.Second+time.Millisecond), time.Second); err != nil {
 		t.Fatal(err)
 	}
 	assertAshState(t, db, staleLot, "released", "passed", "succeeded", 2)
