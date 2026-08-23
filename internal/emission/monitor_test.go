@@ -17,7 +17,7 @@ func TestMonitorUnits(t *testing.T) {
 	for _, tc := range []struct {
 		p, u string
 		ok   bool
-	}{{"NOx", "mg/Nm3", true}, {"SO2", "mg/Nm3", true}, {"NOx", "ppm", false}, {"unknown", "mg/Nm3", false}} {
+	}{{"NOx", "mg/Nm3", true}, {"SO2", "mg/Nm3", true}, {"NOx", "ppm", false}, {"unknown", "mg/Nm3", false}, {"unknown", "", false}} {
 		if (ValidateUnit(tc.p, tc.u) == nil) != tc.ok {
 			t.Fatalf("%s %s", tc.p, tc.u)
 		}

@@ -1,6 +1,7 @@
 package auth
 
 import (
+	"github.com/vance1852/gofire/internal/platform"
 	"net/http"
 	"strings"
 )
@@ -11,12 +12,12 @@ func (m Middleware) Authenticate(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		header := r.Header.Get("Authorization")
 		if !strings.HasPrefix(header, "Bearer ") {
-			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			platform.WriteError(w, r, http.StatusUnauthorized, "unauthorized", "authentication required")
 			return
 		}
 		p, err := m.Service.Authenticate(r.Context(), strings.TrimSpace(strings.TrimPrefix(header, "Bearer ")))
 		if err != nil {
-			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			platform.WriteError(w, r, http.StatusUnauthorized, "unauthorized", "authentication required")
 			return
 		}
 		next.ServeHTTP(w, r.WithContext(WithPrincipal(r.Context(), p)))

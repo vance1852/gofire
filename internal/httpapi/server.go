@@ -25,6 +25,8 @@ func (s Server) Handler() http.Handler {
 	mux.Handle("/healthz", health)
 	mux.Handle("/readyz", health)
 	mux.HandleFunc("/v1/batches/transition", s.transitionBatch)
+	emissionHandler := auth.Middleware{Service: s.Auth}.Authenticate(auth.RequireRole(http.HandlerFunc(s.recordEmission), auth.RoleCompliance, auth.RoleAdmin))
+	mux.Handle("/v1/batches/{batchID}/emissions", emissionHandler)
 	return platform.RequestIDMiddleware(recoverer(mux))
 }
 func recoverer(next http.Handler) http.Handler {
@@ -73,5 +75,46 @@ func (s Server) emission(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	platform.WriteJSON(w, 200, map[string]string{"verdict": string(v)})
+}
+
+type recordEmissionRequest struct {
+	Pollutant string  `json:"pollutant"`
+	Unit      string  `json:"unit"`
+	Value     float64 `json:"value"`
+}
+
+type recordEmissionResponse struct {
+	ID        int64            `json:"id"`
+	Verdict   emission.Verdict `json:"verdict"`
+	SampledAt time.Time        `json:"sampled_at"`
+}
+
+func (s Server) recordEmission(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		platform.WriteError(w, r, http.StatusMethodNotAllowed, "method_not_allowed", "method not allowed")
+		return
+	}
+	principal, ok := auth.PrincipalFromContext(r.Context())
+	if !ok {
+		platform.WriteError(w, r, http.StatusUnauthorized, "unauthorized", "authentication required")
+		return
+	}
+	batchID, err := strconv.ParseInt(r.PathValue("batchID"), 10, 64)
+	if err != nil || batchID < 1 {
+		platform.WriteError(w, r, http.StatusBadRequest, "invalid_batch", "batch id is invalid")
+		return
+	}
+	var in recordEmissionRequest
+	if err := DecodeBody(r, &in); err != nil {
+		platform.WriteError(w, r, http.StatusBadRequest, "invalid_json", "invalid request")
+		return
+	}
+	service := emission.MonitorService{Store: emission.Repository{DB: s.DB}}
+	result, err := service.RecordSample(r.Context(), principal.PlantID, batchID, in.Pollutant, in.Unit, in.Value)
+	if err != nil {
+		MapError(w, r, err)
+		return
+	}
+	platform.WriteJSON(w, http.StatusCreated, recordEmissionResponse{ID: result.ID, Verdict: result.Verdict, SampledAt: result.SampledAt})
 }
 func (s Server) Shutdown(ctx context.Context) error { return nil }

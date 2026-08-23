@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	_ "github.com/lib/pq"
+	"github.com/vance1852/gofire/internal/auth"
 	"github.com/vance1852/gofire/internal/httpapi"
 	"github.com/vance1852/gofire/internal/platform"
 	"net/http"
@@ -33,7 +34,7 @@ func main() {
 		logger.Error("migration failed", "error", err)
 		os.Exit(2)
 	}
-	server := &http.Server{Addr: cfg.ListenAddr, Handler: (httpapi.Server{DB: db}).Handler(), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 20 * time.Second, WriteTimeout: 20 * time.Second, IdleTimeout: 60 * time.Second}
+	server := &http.Server{Addr: cfg.ListenAddr, Handler: (httpapi.Server{DB: db, Auth: auth.Service{DB: db, SessionTTL: 12 * time.Hour}}).Handler(), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 20 * time.Second, WriteTimeout: 20 * time.Second, IdleTimeout: 60 * time.Second}
 	go func() {
 		logger.Info("server started", "addr", cfg.ListenAddr)
 		if err := server.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {

@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"github.com/google/uuid"
+	"github.com/vance1852/gofire/internal/platform"
 	"net/http"
 	"time"
 )
@@ -62,7 +63,7 @@ func RequireRole(next http.Handler, allowed ...Role) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		p, ok := r.Context().Value(principalKey{}).(Principal)
 		if !ok || !set[p.Role] {
-			http.Error(w, "forbidden", http.StatusForbidden)
+			platform.WriteError(w, r, http.StatusForbidden, "forbidden", "permission denied")
 			return
 		}
 		next.ServeHTTP(w, r)

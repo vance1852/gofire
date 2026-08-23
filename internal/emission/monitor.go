@@ -46,8 +46,9 @@ func GroupIncidents(readings []Reading, limits map[string]float64) []Incident {
 }
 func ValidateUnit(pollutant, unit string) error {
 	expected := map[string]string{"NOx": "mg/Nm3", "SO2": "mg/Nm3", "dust": "mg/Nm3", "CO": "mg/Nm3"}
-	if expected[pollutant] != unit {
-		return fmt.Errorf("unit %s is not valid for %s", unit, pollutant)
+	expectedUnit, known := expected[pollutant]
+	if !known || expectedUnit != unit {
+		return fmt.Errorf("%w: unit %s is not valid for %s", ErrInvalidUnit, unit, pollutant)
 	}
 	return nil
 }
