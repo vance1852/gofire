@@ -2,18 +2,25 @@
 
 Gofire is a production-oriented waste-incineration operations backend. It tracks waste intake, furnace batches, emissions, ash stabilization, manifests, maintenance, compliance and audit history.
 
+The backend uses PostgreSQL for production state. Ordered SQL migrations are embedded in the server binary and applied transactionally at startup; the copies under `migrations/` are provided for operations review. The service keeps request contexts across HTTP, service and repository calls, and returns request IDs in its JSON error contract.
+
 ## Run
 
-Set `GOFIRE_DATABASE_URL` to a PostgreSQL DSN, then run `go run ./cmd/server`. The service applies ordered migrations on startup. `GET /healthz` is liveness; `GET /readyz` checks the database.
+Copy the values from `.env.example` into the process environment and set `GOFIRE_DATABASE_URL` to the target PostgreSQL DSN. Start the backend with `make run` or `GOTOOLCHAIN=local go run ./cmd/server`. `GET /healthz` is liveness; `GET /readyz` checks the database.
 
 Compliance and admin sessions can record a batch reading with `POST /v1/batches/{batchID}/emissions` and a Bearer token. The endpoint resolves the plant's active pollutant limit, evaluates the reading, and persists it in `emission_samples`.
 
+The root `Dockerfile` builds `cmd/server` with Go 1.22 and runs the resulting static binary as a non-root user. Supply the same database environment variables when starting the image.
+
 ## Validation
 
-`GOTOOLCHAIN=local go test ./... -count=1`
+Run the complete local gates through the Make targets:
 
-`GOTOOLCHAIN=local go test -race ./... -count=1`
+```text
+make test
+make race
+make vet
+make build
+```
 
-`GOTOOLCHAIN=local go vet ./...`
-
-`GOTOOLCHAIN=local go build ./...`
+PostgreSQL integration tests use `GOFIRE_TEST_DATABASE_URL`. If it is absent, those tests report a skip and must not be cited as database verification.
