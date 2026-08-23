@@ -9,10 +9,10 @@ import (
 type LifecycleRepository interface {
 	RaiseAlarm(context.Context, int64, int64, string, AlarmLevel, string, time.Time) (Alarm, error)
 	ClearAlarm(context.Context, int64, int64, int64, int64, time.Time) (Alarm, error)
-	CompleteSafely(context.Context, int64, int64, *int64, time.Time) (Batch, error)
-	AbortWithRecovery(context.Context, int64, int64, *int64, string, time.Time) (Batch, RecoveryJob, error)
-	ClaimRecovery(context.Context, int64, int64, int64, string, time.Time, time.Time) (RecoveryJob, error)
-	ResumeRecoveredBatch(context.Context, int64, int64, int64, int64, int64, string, time.Time) (Batch, RecoveryJob, error)
+	CompleteSafely(context.Context, int64, int64, int64, time.Time) (Batch, error)
+	AbortWithRecovery(context.Context, int64, int64, int64, string, time.Time) (Batch, RecoveryJob, error)
+	ClaimRecovery(context.Context, int64, int64, int64, string, time.Duration) (RecoveryJob, error)
+	ResumeRecoveredBatch(context.Context, int64, int64, int64, int64, int64, string) (Batch, RecoveryJob, error)
 }
 
 type LifecycleService struct {
@@ -46,7 +46,7 @@ func (s LifecycleService) Complete(ctx context.Context, batchID, version int64, 
 	if err := s.ready(ctx); err != nil {
 		return Batch{}, err
 	}
-	batch, err := s.Repository.CompleteSafely(ctx, batchID, version, &actorID, s.now())
+	batch, err := s.Repository.CompleteSafely(ctx, batchID, version, actorID, s.now())
 	if err != nil {
 		return Batch{}, fmt.Errorf("complete incineration safely: %w", err)
 	}
@@ -57,7 +57,7 @@ func (s LifecycleService) Abort(ctx context.Context, batchID, version, actorID i
 	if err := s.ready(ctx); err != nil {
 		return Batch{}, RecoveryJob{}, err
 	}
-	batch, job, err := s.Repository.AbortWithRecovery(ctx, batchID, version, &actorID, reason, s.now())
+	batch, job, err := s.Repository.AbortWithRecovery(ctx, batchID, version, actorID, reason, s.now())
 	if err != nil {
 		return Batch{}, RecoveryJob{}, fmt.Errorf("abort incineration for recovery: %w", err)
 	}
@@ -71,8 +71,7 @@ func (s LifecycleService) ClaimRecovery(ctx context.Context, jobID, version, act
 	if leaseFor <= 0 {
 		return RecoveryJob{}, fmt.Errorf("claim burn recovery: lease duration must be positive")
 	}
-	now := s.now()
-	job, err := s.Repository.ClaimRecovery(ctx, jobID, version, actorID, leaseToken, now.Add(leaseFor), now)
+	job, err := s.Repository.ClaimRecovery(ctx, jobID, version, actorID, leaseToken, leaseFor)
 	if err != nil {
 		return RecoveryJob{}, fmt.Errorf("claim burn recovery work: %w", err)
 	}
@@ -83,7 +82,7 @@ func (s LifecycleService) Resume(ctx context.Context, batchID, batchVersion, job
 	if err := s.ready(ctx); err != nil {
 		return Batch{}, RecoveryJob{}, err
 	}
-	batch, job, err := s.Repository.ResumeRecoveredBatch(ctx, batchID, batchVersion, jobID, jobVersion, actorID, leaseToken, s.now())
+	batch, job, err := s.Repository.ResumeRecoveredBatch(ctx, batchID, batchVersion, jobID, jobVersion, actorID, leaseToken)
 	if err != nil {
 		return Batch{}, RecoveryJob{}, fmt.Errorf("resume recovered incineration: %w", err)
 	}

@@ -11,25 +11,24 @@ import (
 )
 
 var (
-	ErrBatchNotFound         = errors.New("burn batch not found")
-	ErrBatchVersionConflict  = errors.New("burn batch version conflict")
-	ErrBatchStateConflict    = errors.New("burn batch state conflict")
-	ErrCriticalAlarmActive   = errors.New("active critical burn alarm")
-	ErrAlarmNotFound         = errors.New("burn alarm not found")
-	ErrAlarmVersionConflict  = errors.New("burn alarm version conflict")
-	ErrRecoveryNotFound      = errors.New("burn recovery job not found")
-	ErrRecoveryConflict      = errors.New("burn recovery job conflict")
-	ErrRecoveryLeaseMismatch = errors.New("burn recovery lease mismatch")
-	ErrRecoveryLeaseExpired  = errors.New("burn recovery lease expired")
+	ErrBatchNotFound            = errors.New("burn batch not found")
+	ErrBatchVersionConflict     = errors.New("burn batch version conflict")
+	ErrBatchStateConflict       = errors.New("burn batch state conflict")
+	ErrActorForbidden           = errors.New("burn actor is not permitted for this plant")
+	ErrLifecycleCommandRequired = errors.New("terminal burn transition requires a lifecycle command")
+	ErrCriticalAlarmActive      = errors.New("active critical burn alarm")
+	ErrAlarmNotFound            = errors.New("burn alarm not found")
+	ErrAlarmVersionConflict     = errors.New("burn alarm version conflict")
+	ErrRecoveryNotFound         = errors.New("burn recovery job not found")
+	ErrRecoveryConflict         = errors.New("burn recovery job conflict")
+	ErrRecoveryLeaseMismatch    = errors.New("burn recovery lease mismatch")
+	ErrRecoveryLeaseExpired     = errors.New("burn recovery lease expired")
 )
 
 func (r Repository) RaiseAlarm(ctx context.Context, batchID, actorID int64, code string, level AlarmLevel, message string, at time.Time) (Alarm, error) {
 	alarm, err := Raise(code, level, message, at)
 	if err != nil {
 		return Alarm{}, err
-	}
-	if actorID <= 0 {
-		return Alarm{}, fmt.Errorf("raise burn alarm: actor is required")
 	}
 	tx, err := r.beginLifecycleTx(ctx)
 	if err != nil {
@@ -38,6 +37,9 @@ func (r Repository) RaiseAlarm(ctx context.Context, batchID, actorID int64, code
 	defer tx.Rollback()
 	batch, err := lockBatch(ctx, tx, batchID)
 	if err != nil {
+		return Alarm{}, fmt.Errorf("raise burn alarm: %w", err)
+	}
+	if err = requireActorForBatch(ctx, tx, batch.PlantID, actorID); err != nil {
 		return Alarm{}, fmt.Errorf("raise burn alarm: %w", err)
 	}
 	if batch.Status == Completed {
@@ -60,15 +62,19 @@ func (r Repository) RaiseAlarm(ctx context.Context, batchID, actorID int64, code
 }
 
 func (r Repository) ClearAlarm(ctx context.Context, batchID, alarmID, version, actorID int64, at time.Time) (Alarm, error) {
-	if actorID <= 0 || at.IsZero() {
-		return Alarm{}, fmt.Errorf("clear burn alarm: actor and time are required")
+	if at.IsZero() {
+		return Alarm{}, fmt.Errorf("clear burn alarm: time is required")
 	}
 	tx, err := r.beginLifecycleTx(ctx)
 	if err != nil {
 		return Alarm{}, err
 	}
 	defer tx.Rollback()
-	if _, err = lockBatch(ctx, tx, batchID); err != nil {
+	batch, err := lockBatch(ctx, tx, batchID)
+	if err != nil {
+		return Alarm{}, fmt.Errorf("clear burn alarm: %w", err)
+	}
+	if err = requireActorForBatch(ctx, tx, batch.PlantID, actorID); err != nil {
 		return Alarm{}, fmt.Errorf("clear burn alarm: %w", err)
 	}
 	alarm, err := lockAlarm(ctx, tx, batchID, alarmID)
@@ -103,7 +109,10 @@ func (r Repository) ClearAlarm(ctx context.Context, batchID, alarmID, version, a
 	return cleared, nil
 }
 
-func (r Repository) CompleteSafely(ctx context.Context, batchID, version int64, actor *int64, at time.Time) (Batch, error) {
+func (r Repository) CompleteSafely(ctx context.Context, batchID, version, actorID int64, at time.Time) (Batch, error) {
+	if at.IsZero() {
+		return Batch{}, fmt.Errorf("complete burn batch: time is required")
+	}
 	tx, err := r.beginLifecycleTx(ctx)
 	if err != nil {
 		return Batch{}, err
@@ -113,10 +122,13 @@ func (r Repository) CompleteSafely(ctx context.Context, batchID, version int64, 
 	if err != nil {
 		return Batch{}, fmt.Errorf("complete burn batch: %w", err)
 	}
-	if err = requireBatchVersion(batch, version); err != nil {
+	if err = requireActorForBatch(ctx, tx, batch.PlantID, actorID); err != nil {
 		return Batch{}, fmt.Errorf("complete burn batch: %w", err)
 	}
-	updated, err := Advance(batch, Completed, at)
+	if err = requireBatchVersion(batch.Batch, version); err != nil {
+		return Batch{}, fmt.Errorf("complete burn batch: %w", err)
+	}
+	updated, err := Advance(batch.Batch, Completed, at)
 	if err != nil {
 		return Batch{}, fmt.Errorf("complete burn batch: %w: %v", ErrBatchStateConflict, err)
 	}
@@ -141,7 +153,7 @@ func (r Repository) CompleteSafely(ctx context.Context, batchID, version int64, 
 	if err = requireOneRow(result, ErrBatchVersionConflict); err != nil {
 		return Batch{}, err
 	}
-	if err = insertBurnEvent(ctx, tx, batchID, "completed", actor, at, map[string]any{"previous_status": batch.Status}); err != nil {
+	if err = insertBurnEvent(ctx, tx, batchID, "completed", &actorID, at, map[string]any{"previous_status": batch.Status}); err != nil {
 		return Batch{}, err
 	}
 	if err := tx.Commit(); err != nil {
@@ -150,7 +162,7 @@ func (r Repository) CompleteSafely(ctx context.Context, batchID, version int64, 
 	return updated, nil
 }
 
-func (r Repository) AbortWithRecovery(ctx context.Context, batchID, version int64, actor *int64, reason string, at time.Time) (Batch, RecoveryJob, error) {
+func (r Repository) AbortWithRecovery(ctx context.Context, batchID, version, actorID int64, reason string, at time.Time) (Batch, RecoveryJob, error) {
 	reason = strings.TrimSpace(reason)
 	if reason == "" || at.IsZero() {
 		return Batch{}, RecoveryJob{}, fmt.Errorf("abort burn batch: reason and time are required")
@@ -164,10 +176,17 @@ func (r Repository) AbortWithRecovery(ctx context.Context, batchID, version int6
 	if err != nil {
 		return Batch{}, RecoveryJob{}, fmt.Errorf("abort burn batch: %w", err)
 	}
-	if err = requireBatchVersion(batch, version); err != nil {
+	if err = requireActorForBatch(ctx, tx, batch.PlantID, actorID); err != nil {
 		return Batch{}, RecoveryJob{}, fmt.Errorf("abort burn batch: %w", err)
 	}
-	updated, err := Advance(batch, Aborted, at)
+	recoveryAt, err := databaseNow(ctx, tx)
+	if err != nil {
+		return Batch{}, RecoveryJob{}, fmt.Errorf("abort burn batch: %w", err)
+	}
+	if err = requireBatchVersion(batch.Batch, version); err != nil {
+		return Batch{}, RecoveryJob{}, fmt.Errorf("abort burn batch: %w", err)
+	}
+	updated, err := Advance(batch.Batch, Aborted, at)
 	if err != nil {
 		return Batch{}, RecoveryJob{}, fmt.Errorf("abort burn batch: %w: %v", ErrBatchStateConflict, err)
 	}
@@ -181,18 +200,18 @@ func (r Repository) AbortWithRecovery(ctx context.Context, batchID, version int6
 	if err = requireOneRow(result, ErrBatchVersionConflict); err != nil {
 		return Batch{}, RecoveryJob{}, err
 	}
-	job := RecoveryJob{BatchID: batchID, Status: RecoveryPending, Reason: reason, RequestedBy: actor, Version: 1, CreatedAt: at}
+	job := RecoveryJob{BatchID: batchID, Status: RecoveryPending, Reason: reason, RequestedBy: &actorID, Version: 1, CreatedAt: recoveryAt}
 	err = tx.QueryRowContext(ctx, `
 		INSERT INTO burn_recovery_jobs(batch_id,status,reason,requested_by,created_at)
 		VALUES($1,'pending',$2,$3,$4)
-		RETURNING id`, batchID, reason, actor, at).Scan(&job.ID)
+		RETURNING id`, batchID, reason, actorID, recoveryAt).Scan(&job.ID)
 	if err != nil {
 		return Batch{}, RecoveryJob{}, fmt.Errorf("create burn recovery job: %w", err)
 	}
-	if err = insertBurnEvent(ctx, tx, batchID, "aborted", actor, at, map[string]any{"previous_status": batch.Status, "reason": reason, "recovery_job_id": job.ID}); err != nil {
+	if err = insertBurnEvent(ctx, tx, batchID, "aborted", &actorID, at, map[string]any{"previous_status": batch.Status, "reason": reason, "recovery_job_id": job.ID}); err != nil {
 		return Batch{}, RecoveryJob{}, err
 	}
-	if err = insertRecoveryEvent(ctx, tx, job.ID, batchID, "requested", string(batch.Status), string(Aborted), actor, at, map[string]any{"reason": reason}); err != nil {
+	if err = insertRecoveryEvent(ctx, tx, job.ID, batchID, "requested", "none", string(RecoveryPending), &actorID, recoveryAt, map[string]any{"reason": reason}); err != nil {
 		return Batch{}, RecoveryJob{}, err
 	}
 	if err := tx.Commit(); err != nil {
@@ -201,30 +220,52 @@ func (r Repository) AbortWithRecovery(ctx context.Context, batchID, version int6
 	return updated, job, nil
 }
 
-func (r Repository) ClaimRecovery(ctx context.Context, jobID, version, actorID int64, leaseToken string, leaseUntil, at time.Time) (RecoveryJob, error) {
+func (r Repository) ClaimRecovery(ctx context.Context, jobID, version, actorID int64, leaseToken string, leaseFor time.Duration) (RecoveryJob, error) {
 	leaseToken = strings.TrimSpace(leaseToken)
-	if actorID <= 0 || leaseToken == "" || !leaseUntil.After(at) {
-		return RecoveryJob{}, fmt.Errorf("claim burn recovery: actor, token and future lease are required")
+	if leaseToken == "" || leaseFor <= 0 {
+		return RecoveryJob{}, fmt.Errorf("claim burn recovery: token and positive lease duration are required")
 	}
 	tx, err := r.beginLifecycleTx(ctx)
 	if err != nil {
 		return RecoveryJob{}, err
 	}
 	defer tx.Rollback()
+	batchID, err := recoveryJobBatchID(ctx, tx, jobID)
+	if err != nil {
+		return RecoveryJob{}, fmt.Errorf("claim burn recovery: %w", err)
+	}
+	batch, err := lockBatch(ctx, tx, batchID)
+	if err != nil {
+		return RecoveryJob{}, fmt.Errorf("claim burn recovery: %w", err)
+	}
+	if err = requireActorForBatch(ctx, tx, batch.PlantID, actorID); err != nil {
+		return RecoveryJob{}, fmt.Errorf("claim burn recovery: %w", err)
+	}
+	if batch.Status != Aborted {
+		return RecoveryJob{}, fmt.Errorf("claim recovery for batch in %s: %w", batch.Status, ErrRecoveryConflict)
+	}
 	job, err := lockRecoveryJob(ctx, tx, jobID)
 	if err != nil {
 		return RecoveryJob{}, fmt.Errorf("claim burn recovery: %w", err)
 	}
-	claimable := job.Status == RecoveryPending || (job.Status == RecoveryInProgress && job.LeaseUntil != nil && !job.LeaseUntil.After(at))
+	if job.BatchID != batchID {
+		return RecoveryJob{}, fmt.Errorf("claim burn recovery job batch changed: %w", ErrRecoveryConflict)
+	}
+	dbNow, err := databaseNow(ctx, tx)
+	if err != nil {
+		return RecoveryJob{}, fmt.Errorf("claim burn recovery: %w", err)
+	}
+	claimable := job.Status == RecoveryPending || (job.Status == RecoveryInProgress && job.LeaseUntil != nil && !job.LeaseUntil.After(dbNow))
 	if job.Version != version || !claimable {
 		return RecoveryJob{}, fmt.Errorf("claim burn recovery expected available version %d, current %s version %d: %w", version, job.Status, job.Version, ErrRecoveryConflict)
 	}
 	previousStatus := job.Status
+	leaseUntil := dbNow.Add(leaseFor)
 	result, err := tx.ExecContext(ctx, `
 		UPDATE burn_recovery_jobs
 		SET status='in_progress',assigned_to=$1,lease_token=$2,lease_until=$3,version=version+1
 		WHERE id=$4 AND version=$5
-		  AND (status='pending' OR (status='in_progress' AND lease_until <= $6))`, actorID, leaseToken, leaseUntil, jobID, version, at)
+		  AND (status='pending' OR (status='in_progress' AND lease_until <= $6))`, actorID, leaseToken, leaseUntil, jobID, version, dbNow)
 	if err != nil {
 		return RecoveryJob{}, fmt.Errorf("persist burn recovery claim: %w", err)
 	}
@@ -236,7 +277,7 @@ func (r Repository) ClaimRecovery(ctx context.Context, jobID, version, actorID i
 	job.LeaseToken = &leaseToken
 	job.LeaseUntil = &leaseUntil
 	job.Version++
-	if err = insertRecoveryEvent(ctx, tx, job.ID, job.BatchID, "claimed", string(previousStatus), string(RecoveryInProgress), &actorID, at, map[string]any{"lease_until": leaseUntil}); err != nil {
+	if err = insertRecoveryEvent(ctx, tx, job.ID, job.BatchID, "claimed", string(previousStatus), string(RecoveryInProgress), &actorID, dbNow, map[string]any{"lease_until": leaseUntil}); err != nil {
 		return RecoveryJob{}, err
 	}
 	if err := tx.Commit(); err != nil {
@@ -245,9 +286,10 @@ func (r Repository) ClaimRecovery(ctx context.Context, jobID, version, actorID i
 	return job, nil
 }
 
-func (r Repository) ResumeRecoveredBatch(ctx context.Context, batchID, batchVersion, jobID, jobVersion, actorID int64, leaseToken string, at time.Time) (Batch, RecoveryJob, error) {
-	if actorID <= 0 || strings.TrimSpace(leaseToken) == "" || at.IsZero() {
-		return Batch{}, RecoveryJob{}, fmt.Errorf("resume burn batch: actor, lease token and time are required")
+func (r Repository) ResumeRecoveredBatch(ctx context.Context, batchID, batchVersion, jobID, jobVersion, actorID int64, leaseToken string) (Batch, RecoveryJob, error) {
+	leaseToken = strings.TrimSpace(leaseToken)
+	if leaseToken == "" {
+		return Batch{}, RecoveryJob{}, fmt.Errorf("resume burn batch: lease token is required")
 	}
 	tx, err := r.beginLifecycleTx(ctx)
 	if err != nil {
@@ -258,11 +300,14 @@ func (r Repository) ResumeRecoveredBatch(ctx context.Context, batchID, batchVers
 	if err != nil {
 		return Batch{}, RecoveryJob{}, fmt.Errorf("resume burn batch: %w", err)
 	}
+	if err = requireActorForBatch(ctx, tx, batch.PlantID, actorID); err != nil {
+		return Batch{}, RecoveryJob{}, fmt.Errorf("resume burn batch: %w", err)
+	}
 	job, err := lockRecoveryJob(ctx, tx, jobID)
 	if err != nil {
 		return Batch{}, RecoveryJob{}, fmt.Errorf("resume burn batch: %w", err)
 	}
-	if err = requireBatchVersion(batch, batchVersion); err != nil {
+	if err = requireBatchVersion(batch.Batch, batchVersion); err != nil {
 		return Batch{}, RecoveryJob{}, fmt.Errorf("resume burn batch: %w", err)
 	}
 	if batch.Status != Aborted {
@@ -274,7 +319,11 @@ func (r Repository) ResumeRecoveredBatch(ctx context.Context, batchID, batchVers
 	if job.AssignedTo == nil || *job.AssignedTo != actorID || job.LeaseToken == nil || *job.LeaseToken != leaseToken {
 		return Batch{}, RecoveryJob{}, fmt.Errorf("resume burn batch: %w", ErrRecoveryLeaseMismatch)
 	}
-	if job.LeaseUntil == nil || !job.LeaseUntil.After(at) {
+	dbNow, err := databaseNow(ctx, tx)
+	if err != nil {
+		return Batch{}, RecoveryJob{}, fmt.Errorf("resume burn batch: %w", err)
+	}
+	if job.LeaseUntil == nil || !job.LeaseUntil.After(dbNow) {
 		return Batch{}, RecoveryJob{}, fmt.Errorf("resume burn batch: %w", ErrRecoveryLeaseExpired)
 	}
 	var activeCritical bool
@@ -297,14 +346,15 @@ func (r Repository) ResumeRecoveredBatch(ctx context.Context, batchID, batchVers
 	jobResult, err := tx.ExecContext(ctx, `
 		UPDATE burn_recovery_jobs
 		SET status='completed',assigned_to=NULL,lease_token=NULL,lease_until=NULL,completed_at=$1,version=version+1
-		WHERE id=$2 AND batch_id=$3 AND version=$4 AND status='in_progress' AND assigned_to=$5 AND lease_token=$6`, at, jobID, batchID, jobVersion, actorID, leaseToken)
+		WHERE id=$2 AND batch_id=$3 AND version=$4 AND status='in_progress'
+		  AND assigned_to=$5 AND lease_token=$6 AND lease_until > $7`, dbNow, jobID, batchID, jobVersion, actorID, leaseToken, dbNow)
 	if err != nil {
 		return Batch{}, RecoveryJob{}, fmt.Errorf("complete burn recovery job: %w", err)
 	}
 	if err = requireOneRow(jobResult, ErrRecoveryConflict); err != nil {
 		return Batch{}, RecoveryJob{}, err
 	}
-	updatedBatch := batch
+	updatedBatch := batch.Batch
 	updatedBatch.Status = Queued
 	updatedBatch.Version++
 	updatedBatch.StartedAt = nil
@@ -314,12 +364,12 @@ func (r Repository) ResumeRecoveredBatch(ctx context.Context, batchID, batchVers
 	updatedJob.AssignedTo = nil
 	updatedJob.LeaseToken = nil
 	updatedJob.LeaseUntil = nil
-	updatedJob.CompletedAt = &at
+	updatedJob.CompletedAt = &dbNow
 	updatedJob.Version++
-	if err = insertBurnEvent(ctx, tx, batchID, "recovered", &actorID, at, map[string]any{"previous_status": batch.Status, "recovery_job_id": job.ID}); err != nil {
+	if err = insertBurnEvent(ctx, tx, batchID, "recovered", &actorID, dbNow, map[string]any{"previous_status": batch.Status, "recovery_job_id": job.ID}); err != nil {
 		return Batch{}, RecoveryJob{}, err
 	}
-	if err = insertRecoveryEvent(ctx, tx, job.ID, batchID, "completed", string(RecoveryInProgress), string(RecoveryCompleted), &actorID, at, map[string]any{"resulting_batch_status": Queued}); err != nil {
+	if err = insertRecoveryEvent(ctx, tx, job.ID, batchID, "completed", string(RecoveryInProgress), string(RecoveryCompleted), &actorID, dbNow, map[string]any{"resulting_batch_status": Queued}); err != nil {
 		return Batch{}, RecoveryJob{}, err
 	}
 	if err := tx.Commit(); err != nil {
@@ -342,19 +392,63 @@ func (r Repository) beginLifecycleTx(ctx context.Context) (*sql.Tx, error) {
 	return tx, nil
 }
 
-func lockBatch(ctx context.Context, tx *sql.Tx, batchID int64) (Batch, error) {
-	var batch Batch
+type lockedBatch struct {
+	Batch
+	PlantID int64
+}
+
+func lockBatch(ctx context.Context, tx *sql.Tx, batchID int64) (lockedBatch, error) {
+	var batch lockedBatch
 	err := tx.QueryRowContext(ctx, `
-		SELECT id,status,version,started_at,completed_at
+		SELECT id,plant_id,status,version,started_at,completed_at
 		FROM incineration_batches WHERE id=$1 FOR UPDATE`, batchID).
-		Scan(&batch.ID, &batch.Status, &batch.Version, &batch.StartedAt, &batch.CompletedAt)
+		Scan(&batch.ID, &batch.PlantID, &batch.Status, &batch.Version, &batch.StartedAt, &batch.CompletedAt)
 	if errors.Is(err, sql.ErrNoRows) {
-		return Batch{}, ErrBatchNotFound
+		return lockedBatch{}, ErrBatchNotFound
 	}
 	if err != nil {
-		return Batch{}, err
+		return lockedBatch{}, err
 	}
 	return batch, nil
+}
+
+func requireActorForBatch(ctx context.Context, tx *sql.Tx, plantID, actorID int64) error {
+	var actorPlantID int64
+	var role string
+	var active bool
+	err := tx.QueryRowContext(ctx, `
+		SELECT plant_id,role,active FROM users WHERE id=$1 FOR SHARE`, actorID).
+		Scan(&actorPlantID, &role, &active)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ErrActorForbidden
+	}
+	if err != nil {
+		return fmt.Errorf("lock burn actor: %w", err)
+	}
+	if !active || actorPlantID != plantID || (role != "operator" && role != "admin") {
+		return ErrActorForbidden
+	}
+	return nil
+}
+
+func recoveryJobBatchID(ctx context.Context, tx *sql.Tx, jobID int64) (int64, error) {
+	var batchID int64
+	err := tx.QueryRowContext(ctx, `SELECT batch_id FROM burn_recovery_jobs WHERE id=$1`, jobID).Scan(&batchID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, ErrRecoveryNotFound
+	}
+	if err != nil {
+		return 0, err
+	}
+	return batchID, nil
+}
+
+func databaseNow(ctx context.Context, tx *sql.Tx) (time.Time, error) {
+	var now time.Time
+	if err := tx.QueryRowContext(ctx, `SELECT clock_timestamp()`).Scan(&now); err != nil {
+		return time.Time{}, fmt.Errorf("read database clock: %w", err)
+	}
+	return now, nil
 }
 
 func lockAlarm(ctx context.Context, tx *sql.Tx, batchID, alarmID int64) (Alarm, error) {

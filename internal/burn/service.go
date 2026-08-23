@@ -23,7 +23,7 @@ func (s BatchService) Move(ctx context.Context, b Batch, next Status, actor *int
 		return b, err
 	}
 	if s.Repository != nil {
-		if err = s.Repository.Transition(ctx, b.ID, b.Version, next, at, Event{Type: string(next), At: at, ActorID: actor}); err != nil {
+		if err = s.Repository.Transition(ctx, b.ID, b.Version, next, at, Event{Type: string(next), Payload: []byte(`{}`), At: at, ActorID: actor}); err != nil {
 			return b, fmt.Errorf("persist batch transition: %w", err)
 		}
 	}

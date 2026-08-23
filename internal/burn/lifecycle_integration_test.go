@@ -82,6 +82,42 @@ func newBurnFixture(t *testing.T, db *sql.DB, status Status) burnFixture {
 	return f
 }
 
+func newBurnActor(t *testing.T, db *sql.DB, plantID int64, role string, active bool) int64 {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	var actorID int64
+	username := fmt.Sprintf("burn-%s-%d", role, time.Now().UnixNano())
+	if err := db.QueryRowContext(ctx, `
+		INSERT INTO users(plant_id,username,role,password_hash,active)
+		VALUES($1,$2,$3,'test',$4) RETURNING id`, plantID, username, role, active).Scan(&actorID); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		cleanupCtx, stop := context.WithTimeout(context.Background(), 10*time.Second)
+		defer stop()
+		_, _ = db.ExecContext(cleanupCtx, `DELETE FROM users WHERE id=$1`, actorID)
+	})
+	return actorID
+}
+
+func newBurnPlant(t *testing.T, db *sql.DB) int64 {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	var plantID int64
+	code := fmt.Sprintf("BURN-ACTOR-%d", time.Now().UnixNano())
+	if err := db.QueryRowContext(ctx, `INSERT INTO plants(code,name) VALUES($1,'Burn actor boundary') RETURNING id`, code).Scan(&plantID); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		cleanupCtx, stop := context.WithTimeout(context.Background(), 10*time.Second)
+		defer stop()
+		_, _ = db.ExecContext(cleanupCtx, `DELETE FROM plants WHERE id=$1`, plantID)
+	})
+	return plantID
+}
+
 func TestPostgresBurnCompletionRequiresCriticalAlarmClearance(t *testing.T) {
 	db := burnIntegrationDB(t)
 	f := newBurnFixture(t, db, Cooling)
@@ -154,7 +190,9 @@ func TestPostgresBurnAbortAndRecoveryAreVersionedAndReleaseLease(t *testing.T) {
 	if _, err = service.ClaimRecovery(context.Background(), job.ID, claimed.Version, f.userID, "premature-replacement", 15*time.Minute); !errors.Is(err, ErrRecoveryConflict) {
 		t.Fatalf("active lease replacement error=%v", err)
 	}
-	now = now.Add(16 * time.Minute)
+	if _, err = db.Exec(`UPDATE burn_recovery_jobs SET lease_until=clock_timestamp()-interval '1 second' WHERE id=$1`, job.ID); err != nil {
+		t.Fatal(err)
+	}
 	claimed, err = service.ClaimRecovery(context.Background(), job.ID, claimed.Version, f.userID, "replacement-lease-token", 15*time.Minute)
 	if err != nil {
 		t.Fatal(err)
@@ -197,6 +235,305 @@ func TestPostgresBurnAbortAndRecoveryAreVersionedAndReleaseLease(t *testing.T) {
 	}
 	if recoveryEvents != 4 || burnEvents != 2 {
 		t.Fatalf("recovery events=%d burn events=%d", recoveryEvents, burnEvents)
+	}
+	rows, err := db.Query(`SELECT from_status,to_status FROM burn_recovery_events WHERE recovery_job_id=$1 ORDER BY occurred_at,id`, job.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	var transitions []string
+	for rows.Next() {
+		var from, to string
+		if err = rows.Scan(&from, &to); err != nil {
+			t.Fatal(err)
+		}
+		transitions = append(transitions, from+"->"+to)
+	}
+	if err = rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	wantTransitions := []string{"none->pending", "pending->in_progress", "in_progress->in_progress", "in_progress->completed"}
+	if fmt.Sprint(transitions) != fmt.Sprint(wantTransitions) {
+		t.Fatalf("recovery audit transitions=%v want=%v", transitions, wantTransitions)
+	}
+}
+
+func TestPostgresBurnLifecycleRejectsUnauthorizedActors(t *testing.T) {
+	db := burnIntegrationDB(t)
+	f := newBurnFixture(t, db, Cooling)
+	otherPlantID := newBurnPlant(t, db)
+	otherPlantActor := newBurnActor(t, db, otherPlantID, "operator", true)
+	inactiveActor := newBurnActor(t, db, f.plantID, "operator", false)
+	wrongRoleActor := newBurnActor(t, db, f.plantID, "compliance", true)
+	now := time.Date(2026, 8, 23, 6, 0, 0, 0, time.UTC)
+	service := LifecycleService{Repository: Repository{DB: db}, Clock: func() time.Time { return now }}
+
+	if _, err := service.RaiseAlarm(context.Background(), f.batchID, otherPlantActor, "CROSS_PLANT", Critical, "must not be written"); !errors.Is(err, ErrActorForbidden) {
+		t.Fatalf("cross-plant alarm error=%v", err)
+	}
+	if _, err := service.Complete(context.Background(), f.batchID, f.version, inactiveActor); !errors.Is(err, ErrActorForbidden) {
+		t.Fatalf("inactive completion error=%v", err)
+	}
+	if _, _, err := service.Abort(context.Background(), f.batchID, f.version, wrongRoleActor, "must not create recovery work"); !errors.Is(err, ErrActorForbidden) {
+		t.Fatalf("wrong-role abort error=%v", err)
+	}
+
+	var status Status
+	var version, alarms, jobs, events int64
+	if err := db.QueryRow(`SELECT status,version FROM incineration_batches WHERE id=$1`, f.batchID).Scan(&status, &version); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.QueryRow(`SELECT count(*) FROM burn_alarms WHERE batch_id=$1`, f.batchID).Scan(&alarms); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.QueryRow(`SELECT count(*) FROM burn_recovery_jobs WHERE batch_id=$1`, f.batchID).Scan(&jobs); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.QueryRow(`SELECT count(*) FROM burn_events WHERE batch_id=$1`, f.batchID).Scan(&events); err != nil {
+		t.Fatal(err)
+	}
+	if status != Cooling || version != f.version || alarms != 0 || jobs != 0 || events != 0 {
+		t.Fatalf("unauthorized mutation status=%s version=%d alarms=%d jobs=%d events=%d", status, version, alarms, jobs, events)
+	}
+}
+
+func TestPostgresBurnRecoveryRejectsCrossPlantClaimAndResume(t *testing.T) {
+	db := burnIntegrationDB(t)
+	f := newBurnFixture(t, db, Burning)
+	otherPlantID := newBurnPlant(t, db)
+	otherPlantActor := newBurnActor(t, db, otherPlantID, "operator", true)
+	wrongRoleActor := newBurnActor(t, db, f.plantID, "maintenance", true)
+	now := time.Date(2026, 8, 23, 6, 30, 0, 0, time.UTC)
+	service := LifecycleService{Repository: Repository{DB: db}, Clock: func() time.Time { return now }}
+
+	aborted, job, err := service.Abort(context.Background(), f.batchID, f.version, f.userID, "inspect refractory lining")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = service.ClaimRecovery(context.Background(), job.ID, job.Version, otherPlantActor, "cross-plant-token", time.Minute); !errors.Is(err, ErrActorForbidden) {
+		t.Fatalf("cross-plant claim error=%v", err)
+	}
+	claimed, err := service.ClaimRecovery(context.Background(), job.ID, job.Version, f.userID, "owner-token", time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err = service.Resume(context.Background(), f.batchID, aborted.Version, job.ID, claimed.Version, wrongRoleActor, "owner-token"); !errors.Is(err, ErrActorForbidden) {
+		t.Fatalf("wrong-role resume error=%v", err)
+	}
+	if _, _, err = service.Resume(context.Background(), f.batchID, aborted.Version, job.ID, claimed.Version, otherPlantActor, "owner-token"); !errors.Is(err, ErrActorForbidden) {
+		t.Fatalf("cross-plant resume error=%v", err)
+	}
+	var status RecoveryJobStatus
+	var assignedTo int64
+	var token string
+	if err := db.QueryRow(`SELECT status,assigned_to,lease_token FROM burn_recovery_jobs WHERE id=$1`, job.ID).Scan(&status, &assignedTo, &token); err != nil {
+		t.Fatal(err)
+	}
+	if status != RecoveryInProgress || assignedTo != f.userID || token != "owner-token" {
+		t.Fatalf("unauthorized recovery changed job status=%s actor=%d token=%s", status, assignedTo, token)
+	}
+}
+
+func TestPostgresBurnRecoveryConcurrentClaimHasSingleOwner(t *testing.T) {
+	db := burnIntegrationDB(t)
+	f := newBurnFixture(t, db, Burning)
+	now := time.Date(2026, 8, 23, 7, 0, 0, 0, time.UTC)
+	service := LifecycleService{Repository: Repository{DB: db}, Clock: func() time.Time { return now }}
+	_, job, err := service.Abort(context.Background(), f.batchID, f.version, f.userID, "concurrent recovery ownership")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	type claimResult struct {
+		token string
+		job   RecoveryJob
+		err   error
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	start := make(chan struct{})
+	results := make(chan claimResult, 2)
+	for _, token := range []string{"concurrent-owner-a", "concurrent-owner-b"} {
+		token := token
+		go func() {
+			<-start
+			claimed, claimErr := service.ClaimRecovery(ctx, job.ID, job.Version, f.userID, token, time.Minute)
+			results <- claimResult{token: token, job: claimed, err: claimErr}
+		}()
+	}
+	close(start)
+	var winner claimResult
+	var succeeded, conflicted int
+	for range 2 {
+		result := <-results
+		switch {
+		case result.err == nil:
+			succeeded++
+			winner = result
+		case errors.Is(result.err, ErrRecoveryConflict):
+			conflicted++
+		default:
+			t.Fatalf("unexpected concurrent claim error=%v", result.err)
+		}
+	}
+	if succeeded != 1 || conflicted != 1 {
+		t.Fatalf("concurrent claims succeeded=%d conflicted=%d", succeeded, conflicted)
+	}
+	var status RecoveryJobStatus
+	var assignedTo, version int64
+	var token string
+	if err := db.QueryRow(`SELECT status,assigned_to,lease_token,version FROM burn_recovery_jobs WHERE id=$1`, job.ID).Scan(&status, &assignedTo, &token, &version); err != nil {
+		t.Fatal(err)
+	}
+	if status != RecoveryInProgress || assignedTo != f.userID || token != winner.token || version != winner.job.Version {
+		t.Fatalf("persisted concurrent owner status=%s actor=%d token=%s version=%d winner=%#v", status, assignedTo, token, version, winner)
+	}
+	var claimedEvents int
+	if err := db.QueryRow(`SELECT count(*) FROM burn_recovery_events WHERE recovery_job_id=$1 AND event_type='claimed'`, job.ID).Scan(&claimedEvents); err != nil {
+		t.Fatal(err)
+	}
+	if claimedEvents != 1 {
+		t.Fatalf("concurrent claims wrote %d claim events", claimedEvents)
+	}
+}
+
+func TestPostgresBurnCompletionAndCriticalAlarmSerialize(t *testing.T) {
+	db := burnIntegrationDB(t)
+	f := newBurnFixture(t, db, Cooling)
+	now := time.Date(2026, 8, 23, 7, 30, 0, 0, time.UTC)
+	service := LifecycleService{Repository: Repository{DB: db}, Clock: func() time.Time { return now }}
+
+	type operationResult struct {
+		operation string
+		err       error
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	start := make(chan struct{})
+	results := make(chan operationResult, 2)
+	go func() {
+		<-start
+		_, err := service.Complete(ctx, f.batchID, f.version, f.userID)
+		results <- operationResult{operation: "complete", err: err}
+	}()
+	go func() {
+		<-start
+		_, err := service.RaiseAlarm(ctx, f.batchID, f.userID, "CONCURRENT_CRITICAL", Critical, "completion must serialize with this alarm")
+		results <- operationResult{operation: "raise", err: err}
+	}()
+	close(start)
+	var succeeded int
+	for range 2 {
+		result := <-results
+		if result.err == nil {
+			succeeded++
+			continue
+		}
+		if result.operation == "complete" && !errors.Is(result.err, ErrCriticalAlarmActive) {
+			t.Fatalf("completion race error=%v", result.err)
+		}
+		if result.operation == "raise" && !errors.Is(result.err, ErrBatchStateConflict) {
+			t.Fatalf("alarm race error=%v", result.err)
+		}
+	}
+	if succeeded != 1 {
+		t.Fatalf("serialized operations succeeded=%d", succeeded)
+	}
+	var status Status
+	var activeCritical int
+	if err := db.QueryRow(`SELECT status FROM incineration_batches WHERE id=$1`, f.batchID).Scan(&status); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.QueryRow(`SELECT count(*) FROM burn_alarms WHERE batch_id=$1 AND level='critical' AND cleared_at IS NULL`, f.batchID).Scan(&activeCritical); err != nil {
+		t.Fatal(err)
+	}
+	if status == Completed && activeCritical != 0 {
+		t.Fatalf("completed batch retained %d active critical alarms", activeCritical)
+	}
+	if status == Cooling && activeCritical != 1 {
+		t.Fatalf("cooling race result has active critical alarms=%d", activeCritical)
+	}
+}
+
+func TestPostgresBurnRecoveryUsesDatabaseClockAfterLockWait(t *testing.T) {
+	db := burnIntegrationDB(t)
+	f := newBurnFixture(t, db, Burning)
+	now := time.Date(2026, 8, 23, 8, 0, 0, 0, time.UTC)
+	service := LifecycleService{Repository: Repository{DB: db}, Clock: func() time.Time { return now }}
+	_, job, err := service.Abort(context.Background(), f.batchID, f.version, f.userID, "lease clock arbitration")
+	if err != nil {
+		t.Fatal(err)
+	}
+	claimed, err := service.ClaimRecovery(context.Background(), job.ID, job.Version, f.userID, "expiring-owner", 400*time.Millisecond)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if claimed.LeaseUntil == nil {
+		t.Fatal("claimed lease has no deadline")
+	}
+
+	lockTx, err := db.BeginTx(context.Background(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lockTx.Rollback()
+	if _, err = lockTx.Exec(`SELECT id FROM incineration_batches WHERE id=$1 FOR UPDATE`, f.batchID); err != nil {
+		t.Fatal(err)
+	}
+	type reclaimResult struct {
+		job RecoveryJob
+		err error
+	}
+	started := make(chan struct{})
+	result := make(chan reclaimResult, 1)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	go func() {
+		close(started)
+		reclaimed, reclaimErr := service.ClaimRecovery(ctx, job.ID, claimed.Version, f.userID, "post-wait-owner", time.Minute)
+		result <- reclaimResult{job: reclaimed, err: reclaimErr}
+	}()
+	<-started
+	if wait := time.Until(*claimed.LeaseUntil) + 100*time.Millisecond; wait > 0 {
+		time.Sleep(wait)
+	}
+	if err = lockTx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	reclaimed := <-result
+	if reclaimed.err != nil {
+		t.Fatalf("reclaim after lock wait error=%v", reclaimed.err)
+	}
+	if reclaimed.job.LeaseToken == nil || *reclaimed.job.LeaseToken != "post-wait-owner" || reclaimed.job.Version != claimed.Version+1 {
+		t.Fatalf("reclaimed job=%#v", reclaimed.job)
+	}
+}
+
+func TestPostgresBurnRecoverySchemaProtectsTerminalOwnerAndBatchPair(t *testing.T) {
+	db := burnIntegrationDB(t)
+	first := newBurnFixture(t, db, Burning)
+	second := newBurnFixture(t, db, Burning)
+	now := time.Date(2026, 8, 23, 8, 30, 0, 0, time.UTC)
+	service := LifecycleService{Repository: Repository{DB: db}, Clock: func() time.Time { return now }}
+	_, firstJob, err := service.Abort(context.Background(), first.batchID, first.version, first.userID, "first recovery job")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err = service.Abort(context.Background(), second.batchID, second.version, second.userID, "second recovery job"); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err = db.Exec(`
+		UPDATE burn_recovery_jobs
+		SET status='completed',assigned_to=$1,completed_at=clock_timestamp()
+		WHERE id=$2`, first.userID, firstJob.ID); err == nil {
+		t.Fatal("completed recovery job retained an assigned actor")
+	}
+	if _, err = db.Exec(`
+		INSERT INTO burn_recovery_events(
+			recovery_job_id,batch_id,event_type,from_status,to_status,actor_id,details,occurred_at
+		) VALUES($1,$2,'claimed','pending','in_progress',$3,'{}',clock_timestamp())`, firstJob.ID, second.batchID, first.userID); err == nil {
+		t.Fatal("recovery event accepted a job and batch from different aggregates")
 	}
 }
 

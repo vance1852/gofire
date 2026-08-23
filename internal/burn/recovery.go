@@ -19,7 +19,6 @@ const (
 	RecoveryPending    RecoveryJobStatus = "pending"
 	RecoveryInProgress RecoveryJobStatus = "in_progress"
 	RecoveryCompleted  RecoveryJobStatus = "completed"
-	RecoveryCancelled  RecoveryJobStatus = "cancelled"
 )
 
 type RecoveryJob struct {
