@@ -373,7 +373,15 @@ func (r PostgresCapacityRepository) Cancel(ctx context.Context, actor Actor, in 
 	if err != nil {
 		return CapacityReservation{}, false, capacityDatabaseError(ctx, "release contract daily capacity", err)
 	}
-	if err := appendCapacityAudit(ctx, tx, in.RequestID, "intake_reservation", reservation.ID, cancelAuditAction, actor, map[string]any{
+	if err := tx.Commit(); err != nil {
+		return CapacityReservation{}, false, capacityDatabaseError(ctx, "commit intake cancellation", err)
+	}
+	auditTx, err := r.begin(ctx)
+	if err != nil {
+		return CapacityReservation{}, false, err
+	}
+	defer auditTx.Rollback()
+	if err := appendCapacityAudit(ctx, auditTx, in.RequestID, "intake_reservation", reservation.ID, cancelAuditAction, actor, map[string]any{
 		"delivery_id":       reservation.DeliveryID,
 		"service_date":      formatServiceDate(reservation.ServiceDate),
 		"released_grams":    reservation.ReservedGrams,
@@ -384,8 +392,8 @@ func (r PostgresCapacityRepository) Cancel(ctx context.Context, actor Actor, in 
 	}); err != nil {
 		return CapacityReservation{}, false, err
 	}
-	if err := tx.Commit(); err != nil {
-		return CapacityReservation{}, false, capacityDatabaseError(ctx, "commit intake cancellation", err)
+	if err := auditTx.Commit(); err != nil {
+		return CapacityReservation{}, false, capacityDatabaseError(ctx, "commit intake cancellation audit", err)
 	}
 	return updated, false, nil
 }
