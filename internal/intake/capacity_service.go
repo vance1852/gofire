@@ -73,15 +73,6 @@ func (s CapacityService) Cancel(ctx context.Context, actor Actor, in CancelCapac
 	if err != nil {
 		return CancelCapacityResult{}, err
 	}
-	if actor.Role == CapacityRoleOperator {
-		if canceller, ok := s.Repository.(interface {
-			CancelScheduledDelivery(context.Context, Actor, int64) error
-		}); ok {
-			if err := canceller.CancelScheduledDelivery(ctx, actor, normalized.ReservationID); err != nil {
-				return CancelCapacityResult{}, fmt.Errorf("cancel scheduled intake delivery: %w", err)
-			}
-		}
-	}
 	reservation, replayed, err := s.Repository.Cancel(ctx, actor, normalized)
 	if err != nil {
 		return CancelCapacityResult{}, fmt.Errorf("cancel intake reservation: %w", err)
