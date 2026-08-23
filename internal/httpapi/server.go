@@ -26,9 +26,9 @@ func (s Server) Handler() http.Handler {
 	mux.Handle("/readyz", health)
 	mux.HandleFunc("/v1/batches/transition", s.transitionBatch)
 	authentication := auth.Middleware{Service: s.Auth}
-	mux.Handle("/v1/auth/login", NoCache(JSONRoute(http.MethodPost, s.login)))
-	mux.Handle("/v1/auth/session", NoCache(authentication.Authenticate(JSONRoute(http.MethodGet, s.currentSession))))
-	mux.Handle("/v1/auth/logout", NoCache(authentication.Authenticate(JSONRoute(http.MethodPost, s.logout))))
+	mux.Handle("/v1/auth/login", NoCache(MethodRoute(http.MethodPost, JSONBody(loginBodyLimit, http.HandlerFunc(s.login)))))
+	mux.Handle("/v1/auth/session", NoCache(MethodRoute(http.MethodGet, authentication.Authenticate(http.HandlerFunc(s.currentSession)))))
+	mux.Handle("/v1/auth/logout", NoCache(MethodRoute(http.MethodPost, authentication.Authenticate(http.HandlerFunc(s.logout)))))
 	emissionHandler := authentication.Authenticate(auth.RequireRole(http.HandlerFunc(s.recordEmission), auth.RoleCompliance, auth.RoleAdmin))
 	mux.Handle("/v1/batches/{batchID}/emissions", emissionHandler)
 	return platform.RequestIDMiddleware(recoverer(mux))

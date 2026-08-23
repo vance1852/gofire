@@ -1,12 +1,15 @@
 package httpapi
 
 import (
+	"errors"
 	"net/http"
 	"time"
 
 	"github.com/vance1852/gofire/internal/auth"
 	"github.com/vance1852/gofire/internal/platform"
 )
+
+const loginBodyLimit = 8 * 1024
 
 type loginRequest struct {
 	Username string `json:"username"`
@@ -31,6 +34,10 @@ type loginResponse struct {
 func (s Server) login(w http.ResponseWriter, r *http.Request) {
 	var input loginRequest
 	if err := DecodeBody(r, &input); err != nil {
+		if errors.Is(err, ErrRequestBodyTooLarge) {
+			platform.WriteError(w, r, http.StatusRequestEntityTooLarge, "body_too_large", "request body is too large")
+			return
+		}
 		platform.WriteError(w, r, http.StatusBadRequest, "invalid_json", "invalid request")
 		return
 	}
@@ -50,7 +57,7 @@ func (s Server) login(w http.ResponseWriter, r *http.Request) {
 func (s Server) currentSession(w http.ResponseWriter, r *http.Request) {
 	principal, ok := auth.PrincipalFromContext(r.Context())
 	if !ok {
-		platform.WriteError(w, r, http.StatusUnauthorized, "unauthorized", "authentication required")
+		auth.WriteHTTPError(w, r, auth.ErrSessionNotFound)
 		return
 	}
 	platform.WriteJSON(w, http.StatusOK, map[string]any{"user": userResponse(principal)})
@@ -59,7 +66,7 @@ func (s Server) currentSession(w http.ResponseWriter, r *http.Request) {
 func (s Server) logout(w http.ResponseWriter, r *http.Request) {
 	principal, ok := auth.PrincipalFromContext(r.Context())
 	if !ok {
-		platform.WriteError(w, r, http.StatusUnauthorized, "unauthorized", "authentication required")
+		auth.WriteHTTPError(w, r, auth.ErrSessionNotFound)
 		return
 	}
 	if err := s.Auth.Logout(r.Context(), principal); err != nil {

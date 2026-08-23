@@ -8,12 +8,15 @@ import (
 )
 
 type Config struct {
-	DatabaseURL     string
-	ListenAddr      string
-	ShutdownTimeout time.Duration
-	WorkerInterval  time.Duration
-	WorkerLease     time.Duration
-	Timezone        *time.Location
+	DatabaseURL         string
+	ListenAddr          string
+	ShutdownTimeout     time.Duration
+	WorkerInterval      time.Duration
+	WorkerLease         time.Duration
+	AuthCleanupInterval time.Duration
+	AuthRetention       time.Duration
+	AuthCleanupBatch    int
+	Timezone            *time.Location
 }
 
 func LoadConfig() (Config, error) {
@@ -37,6 +40,18 @@ func LoadConfig() (Config, error) {
 	if err != nil {
 		return Config{}, err
 	}
+	authCleanupInterval, err := durationEnv("GOFIRE_AUTH_CLEANUP_INTERVAL", 15*time.Minute)
+	if err != nil {
+		return Config{}, err
+	}
+	authRetention, err := durationEnv("GOFIRE_AUTH_RETENTION", 30*24*time.Hour)
+	if err != nil {
+		return Config{}, err
+	}
+	authCleanupBatch, err := IntEnv("GOFIRE_AUTH_CLEANUP_BATCH", 500)
+	if err != nil || authCleanupBatch < 1 || authCleanupBatch > 10000 {
+		return Config{}, fmt.Errorf("GOFIRE_AUTH_CLEANUP_BATCH must be between 1 and 10000")
+	}
 	zone := os.Getenv("GOFIRE_TIMEZONE")
 	if zone == "" {
 		zone = "Asia/Shanghai"
@@ -45,7 +60,12 @@ func LoadConfig() (Config, error) {
 	if err != nil {
 		return Config{}, fmt.Errorf("timezone: %w", err)
 	}
-	return Config{DatabaseURL: rawURL, ListenAddr: addr, ShutdownTimeout: timeout, WorkerInterval: interval, WorkerLease: lease, Timezone: loc}, nil
+	return Config{
+		DatabaseURL: rawURL, ListenAddr: addr, ShutdownTimeout: timeout,
+		WorkerInterval: interval, WorkerLease: lease,
+		AuthCleanupInterval: authCleanupInterval, AuthRetention: authRetention, AuthCleanupBatch: authCleanupBatch,
+		Timezone: loc,
+	}, nil
 }
 
 func durationEnv(key string, fallback time.Duration) (time.Duration, error) {

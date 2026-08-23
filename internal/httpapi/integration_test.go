@@ -57,7 +57,7 @@ type emissionFixture struct {
 }
 
 func testAuthService(db *sql.DB, clock platform.Clock) auth.Service {
-	return auth.NewService(auth.Repository{DB: db}, time.Hour, clock)
+	return auth.NewService(auth.Repository{DB: db}, time.Hour)
 }
 
 func mustPasswordHash(t *testing.T, password string) string {

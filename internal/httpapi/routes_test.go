@@ -15,4 +15,7 @@ func TestJSONRouteMethod(t *testing.T) {
 	if res.Code != http.StatusMethodNotAllowed || called {
 		t.Fatal("method guard failed")
 	}
+	if res.Header().Get("Allow") != http.MethodPost {
+		t.Fatalf("allow=%q", res.Header().Get("Allow"))
+	}
 }
