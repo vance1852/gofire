@@ -51,6 +51,24 @@ func TestPostgresMigrationsAreRepeatable(t *testing.T) {
 	if count != 4 {
 		t.Fatalf("expected core tables, got %d", count)
 	}
+	requiredIndexes := []string{
+		"sessions_user_expiry_idx",
+		"deliveries_status_idx",
+		"batches_status_idx",
+		"emission_samples_batch_idx",
+		"worker_jobs_claim_idx",
+		"audit_object_idx",
+	}
+	if err := db.QueryRowContext(ctx, `
+		SELECT count(*)
+		FROM pg_indexes
+		WHERE schemaname = current_schema()
+		  AND indexname = ANY($1)`, pq.Array(requiredIndexes)).Scan(&count); err != nil {
+		t.Fatal(err)
+	}
+	if count != len(requiredIndexes) {
+		t.Fatalf("required operational indexes=%d, want %d", count, len(requiredIndexes))
+	}
 }
 
 func TestPostgresConcurrentMigrationStartup(t *testing.T) {
