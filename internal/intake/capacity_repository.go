@@ -22,27 +22,6 @@ type PostgresCapacityRepository struct {
 	DB *sql.DB
 }
 
-func (r PostgresCapacityRepository) CancelScheduledDelivery(ctx context.Context, actor Actor, reservationID int64) error {
-	result, err := r.DB.ExecContext(ctx, `
-		UPDATE waste_deliveries delivery
-		SET status='cancelled',version=delivery.version+1
-		FROM intake_reservations reservation
-		WHERE reservation.id=$1 AND reservation.owner_id=$2 AND reservation.plant_id=$3
-		  AND delivery.id=reservation.delivery_id AND delivery.status='scheduled'`,
-		reservationID, actor.UserID, actor.PlantID)
-	if err != nil {
-		return capacityDatabaseError(ctx, "cancel scheduled delivery before reservation", err)
-	}
-	affected, err := result.RowsAffected()
-	if err != nil {
-		return capacityDatabaseError(ctx, "inspect scheduled delivery cancellation", err)
-	}
-	if affected != 1 {
-		return fmt.Errorf("%w: reservation=%d", ErrCapacityDeliveryState, reservationID)
-	}
-	return nil
-}
-
 func (r PostgresCapacityRepository) OpenWindow(ctx context.Context, actor Actor, in OpenCapacityWindowInput) (CapacityWindow, error) {
 	tx, err := r.begin(ctx)
 	if err != nil {
